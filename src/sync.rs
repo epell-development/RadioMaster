@@ -304,6 +304,8 @@ pub struct FsOpReply {
     pub errors: Vec<String>,
     /// the new folder (fs/mkdir)
     pub path: Option<PathBuf>,
+    /// what was moved or binned, as it was called before (no longer there)
+    pub gone: Vec<PathBuf>,
 }
 
 impl FsOpReply {
@@ -396,7 +398,10 @@ pub fn move_paths(paths: &[PathBuf], dest: &Path) -> FsOpReply {
             }
         });
         match moved {
-            Ok(()) => out.done += 1,
+            Ok(()) => {
+                out.done += 1;
+                out.gone.push(src.clone());
+            }
             Err(e) => out.errors.push(format!("{}: {e}", src.display())),
         }
     }
@@ -435,7 +440,10 @@ pub fn trash_paths(paths: &[PathBuf]) -> FsOpReply {
             continue;
         }
         match trash::delete(p) {
-            Ok(()) => out.done += 1,
+            Ok(()) => {
+                out.done += 1;
+                out.gone.push(p.clone());
+            }
             Err(e) => out.errors.push(format!("{}: couldn't move it to the bin ({e})", p.display())),
         }
     }
@@ -1160,6 +1168,7 @@ mod tests {
         // a folder moves with what's in it; something already there is left out, the rest still moves
         let r = move_paths(&[root.join("Shows"), root.join("a.mp3"), root.join("gone.mp3")], &archive);
         assert_eq!(r.done, 2);
+        assert_eq!(r.gone, vec![root.join("Shows"), root.join("a.mp3")], "only what moved");
         assert_eq!(r.errors.len(), 1);
         assert!(archive.join("Shows").join("Monday").join("intro.mp3").is_file());
         assert!(!root.join("Shows").exists());

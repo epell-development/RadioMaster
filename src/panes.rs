@@ -975,18 +975,6 @@ impl App {
     fn fx_run(&mut self, op: FxOp, fs: crate::link::Fs) {
         self.fx_busy = true;
         self.fx_note = None;
-        if let FxOp::Move(paths, _) | FxOp::Trash(paths) = &op {
-            // what is moved or binned is no longer picked or cut
-            for (sel, _) in self.fx_sel.values_mut() {
-                sel.retain(|s| !paths.contains(s));
-            }
-            if let Some((_, c)) = &mut self.fx_cut {
-                c.retain(|s| !paths.contains(s));
-            }
-            if self.fx_cut.as_ref().is_some_and(|(_, c)| c.is_empty()) {
-                self.fx_cut = None;
-            }
-        }
         let (moved, binned, made) = (tr("Moved"), tr("Moved to the bin:"), tr("Made the folder"));
         self.dlg(move || {
             Some(match op {

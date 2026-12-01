@@ -1119,6 +1119,16 @@ impl App {
                 }
                 Dlg::FileOp(what, r) => {
                     self.fx_busy = false;
+                    // what moved or went to the bin is no longer picked or cut (what failed still is)
+                    for (sel, _) in self.fx_sel.values_mut() {
+                        sel.retain(|s| !r.gone.contains(s));
+                    }
+                    if let Some((_, c)) = &mut self.fx_cut {
+                        c.retain(|s| !r.gone.contains(s));
+                    }
+                    if self.fx_cut.as_ref().is_some_and(|(_, c)| c.is_empty()) {
+                        self.fx_cut = None;
+                    }
                     // every explorer lists its folder again
                     self.fx_list.clear();
                     for e in &r.errors {
