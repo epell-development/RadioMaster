@@ -543,9 +543,17 @@ impl App {
         let fresh = listed.as_ref().is_some_and(|(q, _)| *q == query);
         let listed = listed.map(|(_, l)| l);
         let mut go: Option<PathBuf> = None;
+        // new folder, move (cut and paste, or drag onto a folder) and the Recycle Bin
+        let may_change = self.perm.edit_playlists || self.perm.jingles || self.perm.settings;
+        let mut op: Option<FxOp> = None;
+        let up = listed.as_ref().and_then(|l| l.parent.clone()).or_else(|| dir.parent().map(|p| p.to_path_buf()));
         ui.horizontal_wrapped(|ui| {
-            if ui.small_button("⬆").on_hover_text(tr("Up one folder")).clicked() {
-                go = listed.as_ref().and_then(|l| l.parent.clone()).or_else(|| dir.parent().map(|p| p.to_path_buf()));
+            let r = ui.small_button("⬆").on_hover_text(tr("Up one folder"));
+            if r.clicked() {
+                go = up.clone();
+            }
+            if let Some(up) = &up {
+                self.fx_drop_target(ui, &r, up, &mut op);
             }
             let places = match &listed {
                 Some(l) => l.places.clone(),
@@ -554,9 +562,11 @@ impl App {
             };
             for root in places {
                 let label = root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| root.display().to_string());
-                if ui.small_button(label.trim_end_matches('\\')).on_hover_text(root.display().to_string()).clicked() {
+                let r = ui.small_button(label.trim_end_matches('\\')).on_hover_text(root.display().to_string());
+                if r.clicked() {
                     go = Some(root.clone());
                 }
+                self.fx_drop_target(ui, &r, &root, &mut op);
             }
             if ui.add_enabled(self.perm.edit_playlists, egui::Button::new(tr("Add folder to playlist")).small()).clicked() {
                 self.add_files_later(self.view_pl, Some(usize::MAX), vec![dir.clone()]);
@@ -590,6 +600,114 @@ impl App {
         });
         let where_ = if fs.is_server() { format!("{} {}", tr("Server:"), dir.display()) } else { dir.display().to_string() };
         ui.label(RichText::new(where_).small().color(GRAY));
+        let server = fs.is_server();
+        let picked: Vec<PathBuf> = {
+            let sel = self.fx_sel.get(&key).map(|(s, _)| s);
+            // (in the order they are listed)
+            listed
+                .as_ref()
+                .map(|l| l.entries.iter().filter(|e| sel.is_some_and(|s| s.contains(&e.path))).map(|e| e.path.clone()).collect())
+                .unwrap_or_default()
+        };
+        let cut = self.fx_cut.as_ref().filter(|(s, _)| *s == server).map(|(_, c)| c.clone()).unwrap_or_default();
+        if may_change {
+            ui.horizontal_wrapped(|ui| {
+                ui.add_enabled_ui(!self.fx_busy, |ui| {
+                    if ui.small_button(format!("📁 {}", tr("New folder"))).on_hover_text(tr("Make a folder in this folder")).clicked() {
+                        self.fx_new.insert(key.clone(), String::new());
+                    }
+                    let n = picked.len();
+                    let many = if n > 1 { format!(" ({n})") } else { String::new() };
+                    if ui
+                        .add_enabled(n > 0, egui::Button::new(format!("✂ {}{many}", tr("Cut"))).small())
+                        .on_hover_text(tr("Pick files or folders to move, then open where they go and click Paste"))
+                        .clicked()
+                    {
+                        self.fx_cut = Some((server, picked.clone()));
+                        self.fx_note = None;
+                    }
+                    let paste =
+                        if cut.len() > 1 { format!("📋 {} ({})", tr("Paste"), cut.len()) } else { format!("📋 {}", tr("Paste")) };
+                    if ui
+                        .add_enabled(!cut.is_empty(), egui::Button::new(paste).small())
+                        .on_hover_text(tr("Move what you cut into this folder"))
+                        .clicked()
+                    {
+                        op = Some(FxOp::Move(cut.clone(), dir.clone()));
+                    }
+                    if ui
+                        .add_enabled(n > 0, egui::Button::new(format!("🗑 {}{many}", bin_action(server))).small())
+                        .on_hover_text(tr("They can be put back from there"))
+                        .clicked()
+                    {
+                        self.fx_trash = Some((key.clone(), picked.clone()));
+                    }
+                });
+                if self.fx_busy {
+                    ui.spinner();
+                }
+            });
+        }
+        if let Some(name) = self.fx_new.get_mut(&key) {
+            let mut done = false;
+            ui.horizontal(|ui| {
+                ui.label("📁");
+                let r = ui.add(egui::TextEdit::singleline(name).hint_text(tr("New folder name")).desired_width(180.0));
+                if !r.has_focus() && name.is_empty() && !r.lost_focus() {
+                    r.request_focus();
+                }
+                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let ok = crate::playout::sync::folder_name_ok(name);
+                if ui.add_enabled(ok.is_ok(), egui::Button::new(tr("Create")).small()).clicked() || (enter && ok.is_ok()) {
+                    op = Some(FxOp::NewFolder(dir.clone(), name.trim().to_string()));
+                    done = true;
+                }
+                if ui.small_button(tr("Cancel")).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    done = true;
+                }
+                if let (Err(e), false) = (&ok, name.is_empty()) {
+                    ui.colored_label(RED, RichText::new(e).small());
+                }
+            });
+            if done {
+                self.fx_new.remove(&key);
+            }
+        }
+        if let Some((_, items)) = self.fx_trash.as_ref().filter(|(k, _)| *k == key).cloned() {
+            let mut answered = false;
+            ui.horizontal_wrapped(|ui| {
+                let what = match items.as_slice() {
+                    [one] => one.file_name().map(|n| format!("\"{}\"", n.to_string_lossy())).unwrap_or_default(),
+                    many => items_text(many.len()),
+                };
+                ui.label(format!("{} {what}?", bin_action(server)));
+                if ui.small_button(RichText::new(bin_action(server)).color(RED)).clicked() {
+                    op = Some(FxOp::Trash(items.clone()));
+                    answered = true;
+                }
+                if ui.small_button(tr("Keep")).clicked() {
+                    answered = true;
+                }
+            });
+            if answered {
+                self.fx_trash = None;
+            }
+        }
+        if let Some((err, text)) = self.fx_note.clone() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(text).small().color(if err { RED } else { GRAY }));
+                if ui.small_button("✖").on_hover_text(tr("Hide")).clicked() {
+                    self.fx_note = None;
+                }
+            });
+        }
+        if !cut.is_empty() {
+            ui.label(
+                RichText::new(format!("✂ {} {}", items_text(cut.len()), tr("cut: open the folder they go to and click Paste")))
+                    .small()
+                    .color(GRAY),
+            );
+        }
         ui.separator();
         // the folder is listed when it changes, on Refresh, or every few seconds — not every frame, and
         // off the UI thread (network and cloud drives, and servers, can take seconds to answer). A search
@@ -600,7 +718,7 @@ impl App {
         let busy = self.fx_loading.get(&key).is_some_and(|(d, _)| *d == dir);
         if stale && !busy {
             self.fx_loading.insert(key.clone(), (dir.clone(), query.clone()));
-            let (k, d, q, folders) = (key.clone(), dir.clone(), query.clone(), core.cfg.library_folders.clone());
+            let (k, d, q, folders, fs) = (key.clone(), dir.clone(), query.clone(), core.cfg.library_folders.clone(), fs.clone());
             self.dlg(move || {
                 let mut list = fs.search(&d, &q, all, &folders);
                 if !q.is_empty() {
@@ -676,16 +794,61 @@ impl App {
                     egui::Align::Center,
                 );
             }
-            let r = ui.selectable_label(false, job).interact(egui::Sense::drag());
+            let selected = self.fx_sel.get(&key).is_some_and(|(s, _)| s.contains(p));
+            let cut_now = cut.contains(p);
+            let job = if cut_now {
+                // (cut: shown in italics, marked, until it is pasted)
+                let mut j = job;
+                for sec in &mut j.sections {
+                    sec.format.italics = true;
+                }
+                RichText::new("   ✂").small().color(GRAY).append_to(&mut j, ui.style(), egui::FontSelection::Default, egui::Align::Center);
+                j
+            } else {
+                job
+            };
+            let r = ui.selectable_label(selected, job).interact(egui::Sense::drag());
             if !e.dir {
                 r.clone().on_hover_text(format!("{} · {}", p.display(), size_text(e.size)));
+            } else {
+                self.fx_drop_target(ui, &r, p, &mut op);
             }
+            if r.clicked() || (r.secondary_clicked() && !selected) || (r.drag_started() && !selected) {
+                let (mods, order) = (ui.input(|i| i.modifiers), &list.entries);
+                let (sel, anchor) = self.fx_sel.entry(key.clone()).or_default();
+                if r.clicked() && mods.command {
+                    if !sel.remove(p) {
+                        sel.insert(p.clone());
+                    }
+                    *anchor = Some(p.clone());
+                } else if r.clicked() && mods.shift && anchor.is_some() {
+                    let at = |x: &PathBuf| order.iter().position(|e| e.path == *x);
+                    if let (Some(a), Some(b)) = (anchor.as_ref().and_then(at), at(p)) {
+                        sel.clear();
+                        sel.extend(order[a.min(b)..=a.max(b)].iter().map(|e| e.path.clone()));
+                    }
+                } else {
+                    sel.clear();
+                    sel.insert(p.clone());
+                    *anchor = Some(p.clone());
+                }
+            }
+            if r.drag_started() && (self.perm.edit_playlists || may_change) {
+                // the picked rows go together (to a playlist, or onto a folder here to move them);
+                // a folder is listed when it is dropped on a playlist, off the UI thread
+                let sel = self.fx_sel.get(&key).map(|(s, _)| s.clone()).unwrap_or_default();
+                let paths: Vec<PathBuf> = list.entries.iter().filter(|e| sel.contains(&e.path)).map(|e| e.path.clone()).collect();
+                let paths = if paths.is_empty() { vec![p.clone()] } else { paths };
+                self.fx_drag = paths.clone();
+                r.dnd_set_drag_payload(super::plview::DragFiles(paths));
+            }
+            let menu_items = if selected && picked.len() > 1 { picked.clone() } else { vec![p.clone()] };
             if !audio {
-                continue; // shown, but not something a playlist can play
-            }
-            if r.drag_started() && self.perm.edit_playlists {
-                // a folder is listed when it is dropped, off the UI thread
-                r.dnd_set_drag_payload(super::plview::DragFiles(vec![p.clone()]));
+                // shown, but not something a playlist can play
+                if may_change {
+                    r.context_menu(|ui| self.fx_file_menu(ui, &key, server, e, &menu_items, &cut, &mut op));
+                }
+                continue;
             }
             if r.double_clicked() {
                 if e.dir {
@@ -697,17 +860,21 @@ impl App {
             r.context_menu(|ui| {
                 if !self.perm.edit_playlists {
                     ui.label(RichText::new(tr("Your account can't change playlists")).small().color(GRAY));
-                    return;
+                } else {
+                    if ui.button(tr("Add to playlist")).clicked() {
+                        add.extend(menu_items.iter().cloned());
+                        ui.close_menu();
+                    }
+                    if !e.dir && menu_items.len() == 1 && ui.button(tr("Insert after selected row")).clicked() {
+                        let at = self.insert_pos(core);
+                        let rows: Vec<PlEntry> = vec![core.entry_quick(p)];
+                        core.with_tab(self.view_pl, |c| c.insert_rows(at, rows));
+                        ui.close_menu();
+                    }
                 }
-                if ui.button(tr("Add to playlist")).clicked() {
-                    add.push(p.clone());
-                    ui.close_menu();
-                }
-                if !e.dir && ui.button(tr("Insert after selected row")).clicked() {
-                    let at = self.insert_pos(core);
-                    let rows: Vec<PlEntry> = vec![core.entry_quick(p)];
-                    core.with_tab(self.view_pl, |c| c.insert_rows(at, rows));
-                    ui.close_menu();
+                if may_change {
+                    ui.separator();
+                    self.fx_file_menu(ui, &key, server, e, &menu_items, &cut, &mut op);
                 }
             });
         }
@@ -727,12 +894,95 @@ impl App {
         if !add.is_empty() && self.perm.edit_playlists {
             self.add_files_later(self.view_pl, Some(usize::MAX), add);
         }
+        if !egui::DragAndDrop::has_any_payload(ui.ctx()) {
+            self.fx_drag.clear();
+        }
+        if let Some(op) = op {
+            self.fx_run(op, fs.clone());
+        }
         if let Some(p) = go {
-            // opening a folder shows what's in it, so the search ends
+            // opening a folder shows what's in it, so the search and the picked rows end
             self.fx_search.remove(&key);
+            self.fx_sel.remove(&key);
+            self.fx_new.remove(&key);
+            if self.fx_trash.as_ref().is_some_and(|(k, _)| *k == key) {
+                self.fx_trash = None;
+            }
             self.fx_dir.insert(key, p);
         }
         ui.small(tr("Double-click a folder to open it, or a file to add it to the playlist you're viewing."));
+        if may_change {
+            ui.small(tr("Drag files onto a folder (or ⬆) to move them there. Ctrl+click or Shift+click picks more than one."));
+        }
+    }
+
+    /// The explorer's file commands for the rows a context menu was opened on.
+    #[allow(clippy::too_many_arguments)]
+    fn fx_file_menu(
+        &mut self,
+        ui: &mut egui::Ui,
+        key: &str,
+        server: bool,
+        e: &crate::playout::sync::FsEntry,
+        items: &[PathBuf],
+        cut: &[PathBuf],
+        op: &mut Option<FxOp>,
+    ) {
+        let many = if items.len() > 1 { format!(" ({})", items.len()) } else { String::new() };
+        if ui.add_enabled(!self.fx_busy, egui::Button::new(format!("✂ {}{many}", tr("Cut")))).clicked() {
+            self.fx_cut = Some((server, items.to_vec()));
+            self.fx_note = None;
+            ui.close_menu();
+        }
+        if e.dir
+            && !cut.is_empty()
+            && ui.add_enabled(!self.fx_busy, egui::Button::new(format!("📋 {}", tr("Paste into this folder")))).clicked()
+        {
+            *op = Some(FxOp::Move(cut.to_vec(), e.path.clone()));
+            ui.close_menu();
+        }
+        if ui.add_enabled(!self.fx_busy, egui::Button::new(format!("🗑 {}{many}", bin_action(server)))).clicked() {
+            self.fx_trash = Some((key.to_string(), items.to_vec()));
+            ui.close_menu();
+        }
+    }
+
+    /// Let `r` (a folder row or button) take files dragged in an explorer, moving them into `folder`.
+    fn fx_drop_target(&mut self, ui: &egui::Ui, r: &egui::Response, folder: &std::path::Path, op: &mut Option<FxOp>) {
+        if self.fx_drag.is_empty() || self.fx_busy || self.fx_drag.iter().any(|d| d == folder) {
+            return;
+        }
+        let ours = |f: &super::plview::DragFiles| f.0 == self.fx_drag;
+        if r.dnd_hover_payload::<super::plview::DragFiles>().is_some_and(|f| ours(&f)) {
+            ui.painter().rect_stroke(r.rect, 3.0, egui::Stroke::new(2.0_f32, ACCENT), egui::StrokeKind::Inside);
+            egui::show_tooltip_at_pointer(ui.ctx(), ui.layer_id(), egui::Id::new("fx_move_tip"), |ui| {
+                ui.label(format!(
+                    "{} {}",
+                    tr("Move to"),
+                    folder.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| folder.display().to_string())
+                ));
+            });
+        }
+        if let Some(f) = super::plview::released::<super::plview::DragFiles>(r) {
+            if ours(&f) {
+                *op = Some(FxOp::Move(f.0.clone(), folder.to_path_buf()));
+            }
+            self.fx_drag.clear();
+        }
+    }
+
+    /// Start a file explorer change off the UI thread; every explorer lists its folder again when it's done.
+    fn fx_run(&mut self, op: FxOp, fs: crate::link::Fs) {
+        self.fx_busy = true;
+        self.fx_note = None;
+        let (moved, binned, made) = (tr("Moved"), tr("Moved to the bin:"), tr("Made the folder"));
+        self.dlg(move || {
+            Some(match op {
+                FxOp::NewFolder(parent, name) => super::Dlg::FileOp(made, fs.new_folder(&parent, &name)),
+                FxOp::Move(paths, dest) => super::Dlg::FileOp(moved, fs.move_to(&paths, &dest)),
+                FxOp::Trash(paths) => super::Dlg::FileOp(binned, fs.trash(&paths)),
+            })
+        });
     }
 
     // ------------------------------------------------------------------ log
@@ -931,6 +1181,35 @@ pub(super) fn row_background(ui: &mut egui::Ui, e: &PlEntry, is_cur: bool) {
     };
     if let Some(c) = c {
         ui.painter().rect_filled(ui.max_rect().expand2(egui::vec2(4.0, 1.0)), 0.0, c);
+    }
+}
+
+/// A file explorer change, run off the UI thread by `App::fx_run`.
+enum FxOp {
+    /// (in this folder, the name)
+    NewFolder(PathBuf, String),
+    /// (these, into this folder)
+    Move(Vec<PathBuf>, PathBuf),
+    Trash(Vec<PathBuf>),
+}
+
+/// "Move to Recycle Bin" / "Move to Trash", as the system the files are on calls it.
+fn bin_action(server: bool) -> &'static str {
+    if server {
+        tr("Move to the server's Recycle Bin / Trash")
+    } else if cfg!(windows) {
+        tr("Move to Recycle Bin")
+    } else {
+        tr("Move to Trash")
+    }
+}
+
+/// "1 item" / "3 items"
+pub(super) fn items_text(n: usize) -> String {
+    if n == 1 {
+        tr("1 item").to_string()
+    } else {
+        format!("{n} {}", tr("items"))
     }
 }
 

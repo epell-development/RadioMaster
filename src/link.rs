@@ -405,6 +405,49 @@ impl Fs {
         }
     }
 
+    /// Make the folder `name` in `parent` (see `sync::make_folder`).
+    pub fn new_folder(&self, parent: &std::path::Path, name: &str) -> sync::FsOpReply {
+        match self {
+            Fs::Local => sync::make_folder(parent, name),
+            Fs::Server(s) => self.op(s, "fs/mkdir", serde_json::json!({ "path": parent, "name": name })),
+        }
+    }
+
+    /// Move files and folders into the folder `dest` (see `sync::move_paths`).
+    pub fn move_to(&self, paths: &[std::path::PathBuf], dest: &std::path::Path) -> sync::FsOpReply {
+        match self {
+            Fs::Local => sync::move_paths(paths, dest),
+            Fs::Server(s) => self.op(s, "fs/move", serde_json::json!({ "paths": paths, "dest": dest })),
+        }
+    }
+
+    /// Move files and folders to the Recycle Bin / Trash, never deleting them for good (see
+    /// `sync::trash_paths`).
+    pub fn trash(&self, paths: &[std::path::PathBuf]) -> sync::FsOpReply {
+        match self {
+            Fs::Local => sync::trash_paths(paths),
+            Fs::Server(s) => self.op(s, "fs/trash", serde_json::json!({ "paths": paths })),
+        }
+    }
+
+    /// A file change made on the server (an older server says it doesn't know the call).
+    fn op(&self, s: &Session, call_name: &str, body: serde_json::Value) -> sync::FsOpReply {
+        // (a move to another drive copies, which can take a while)
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(5))
+            .timeout(Duration::from_secs(600))
+            .tls_config(crate::tls::client_config(&s.pin, Default::default()))
+            .build();
+        call(&agent, &s.base, &s.token, call_name, Some(body)).unwrap_or_else(|e| sync::FsOpReply {
+            errors: vec![if e.text().contains("unknown call") {
+                "the server is too old for this: update RadioMaster Server first".to_string()
+            } else {
+                e.text()
+            }],
+            ..Default::default()
+        })
+    }
+
     /// Audio files as they are, and the audio files in folders (sorted, sub-folders included).
     pub fn expand(&self, paths: Vec<std::path::PathBuf>) -> Vec<std::path::PathBuf> {
         match self {

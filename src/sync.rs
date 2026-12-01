@@ -294,6 +294,172 @@ pub fn search_folder(path: PathBuf, query: &str, all: bool, library_folders: &[S
     out
 }
 
+/// What a file explorer change (new folder, move, Recycle Bin) did.
+#[derive(Serialize, Deserialize, Clone, Default, Debug)]
+#[serde(default)]
+pub struct FsOpReply {
+    /// how many items were changed
+    pub done: usize,
+    /// one line for each item that couldn't be
+    pub errors: Vec<String>,
+    /// the new folder (fs/mkdir)
+    pub path: Option<PathBuf>,
+    /// what was moved or binned, as it was called before (no longer there)
+    pub gone: Vec<PathBuf>,
+}
+
+impl FsOpReply {
+    fn fail(e: impl Into<String>) -> Self {
+        FsOpReply { errors: vec![e.into()], ..Default::default() }
+    }
+}
+
+/// Characters no file name may hold on any of the systems RadioMaster runs on.
+const BAD_NAME_CHARS: &[char] = &['/', '\\', '<', '>', ':', '"', '|', '?', '*'];
+
+/// A new folder's name as typed, if it can be one (it is checked the same way on every system, so a
+/// name that works here also works when the library moves to a Windows server).
+pub fn folder_name_ok(name: &str) -> Result<&str, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("type a name for the folder".into());
+    }
+    if name == "." || name == ".." || name.ends_with('.') || name.chars().any(|c| BAD_NAME_CHARS.contains(&c) || c.is_control()) {
+        return Err(format!("\"{name}\" can't be a folder name (it can't hold / \\ < > : \" | ? * or end with a dot)"));
+    }
+    Ok(name)
+}
+
+/// Make the folder `name` in `parent` (reads and writes the disk).
+pub fn make_folder(parent: &Path, name: &str) -> FsOpReply {
+    let name = match folder_name_ok(name) {
+        Ok(n) => n,
+        Err(e) => return FsOpReply::fail(e),
+    };
+    if !parent.is_dir() {
+        return FsOpReply::fail(format!("{} is not a folder", parent.display()));
+    }
+    let path = parent.join(name);
+    if path.exists() {
+        return FsOpReply::fail(format!("{} already exists", path.display()));
+    }
+    match std::fs::create_dir(&path) {
+        Ok(()) => FsOpReply { done: 1, path: Some(path), ..Default::default() },
+        Err(e) => FsOpReply::fail(format!("{}: {e}", path.display())),
+    }
+}
+
+/// Move files and folders into the folder `dest`, keeping their names (reads and writes the disk).
+/// Nothing is replaced: an item whose name is already taken there stays where it is. Across drives
+/// the item is copied, and the original is removed only once the whole copy is made.
+pub fn move_paths(paths: &[PathBuf], dest: &Path) -> FsOpReply {
+    let mut out = FsOpReply::default();
+    if !dest.is_dir() {
+        return FsOpReply::fail(format!("{} is not a folder", dest.display()));
+    }
+    let real_dest = std::fs::canonicalize(dest).unwrap_or_else(|_| dest.to_path_buf());
+    for src in paths {
+        let Some(name) = src.file_name() else {
+            out.errors.push(format!("{} can't be moved", src.display()));
+            continue;
+        };
+        let meta = match std::fs::symlink_metadata(src) {
+            Ok(m) => m,
+            Err(e) => {
+                out.errors.push(format!("{}: {e}", src.display()));
+                continue;
+            }
+        };
+        let target = dest.join(name);
+        if src.parent().is_some_and(|p| std::fs::canonicalize(p).is_ok_and(|p| p == real_dest)) {
+            continue; // already there
+        }
+        if meta.is_dir() && std::fs::canonicalize(src).is_ok_and(|s| real_dest.starts_with(s)) {
+            out.errors.push(format!("{} can't be moved into itself", src.display()));
+            continue;
+        }
+        if std::fs::symlink_metadata(&target).is_ok() {
+            out.errors.push(format!("{} already exists", target.display()));
+            continue;
+        }
+        let moved = std::fs::rename(src, &target).or_else(|e| {
+            if e.kind() != std::io::ErrorKind::CrossesDevices {
+                return Err(e);
+            }
+            // (another drive: copy, then remove the original once the copy is whole)
+            if meta.is_dir() {
+                copy_dir(src, &target)?;
+                // (if the original can't be removed, part of it may already be: the whole copy is
+                // kept, never removed, so nothing is lost, and the error says so)
+                std::fs::remove_dir_all(src).map_err(|e| {
+                    std::io::Error::other(format!(
+                        "copied to {}, but the original couldn't be removed, so both are there now ({e})",
+                        target.display()
+                    ))
+                })
+            } else {
+                std::fs::copy(src, &target).inspect_err(|_| {
+                    let _ = std::fs::remove_file(&target);
+                })?;
+                // (the original stays: the copy goes again, so the file isn't there twice)
+                std::fs::remove_file(src).inspect_err(|_| {
+                    let _ = std::fs::remove_file(&target);
+                })
+            }
+        });
+        match moved {
+            Ok(()) => {
+                out.done += 1;
+                out.gone.push(src.clone());
+            }
+            Err(e) => out.errors.push(format!("{}: {e}", src.display())),
+        }
+    }
+    out
+}
+
+/// Copy a folder and everything in it to `to` (which mustn't exist yet). When anything fails, the
+/// part already copied is removed again and the original is left alone.
+fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
+    let copy = || -> std::io::Result<()> {
+        std::fs::create_dir(to)?;
+        for e in walkdir::WalkDir::new(from).min_depth(1) {
+            let e = e.map_err(std::io::Error::other)?;
+            let rel = e.path().strip_prefix(from).map_err(std::io::Error::other)?;
+            let t = to.join(rel);
+            if e.file_type().is_dir() {
+                std::fs::create_dir(&t)?;
+            } else {
+                std::fs::copy(e.path(), &t)?;
+            }
+        }
+        Ok(())
+    };
+    copy().inspect_err(|_| {
+        let _ = std::fs::remove_dir_all(to);
+    })
+}
+
+/// Move files and folders to the Recycle Bin (Windows) or the Trash (macOS, Linux), where they can
+/// be put back from. Never deletes for good: when the system has no bin for an item, it stays.
+pub fn trash_paths(paths: &[PathBuf]) -> FsOpReply {
+    let mut out = FsOpReply::default();
+    for p in paths {
+        if std::fs::symlink_metadata(p).is_err() {
+            out.errors.push(format!("{} is no longer there", p.display()));
+            continue;
+        }
+        match trash::delete(p) {
+            Ok(()) => {
+                out.done += 1;
+                out.gone.push(p.clone());
+            }
+            Err(e) => out.errors.push(format!("{}: couldn't move it to the bin ({e})", p.display())),
+        }
+    }
+    out
+}
+
 #[derive(Serialize, Deserialize, Clone, Default, Debug)]
 #[serde(default)]
 pub struct TabWire {
@@ -996,6 +1162,35 @@ impl Playout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explorer_folder_names_and_moves() {
+        assert_eq!(folder_name_ok("  Jingles "), Ok("Jingles"));
+        for bad in ["", "  ", ".", "..", "a/b", "a\\b", "what?", "dots.", "x:y"] {
+            assert!(folder_name_ok(bad).is_err(), "{bad:?}");
+        }
+        let root = std::env::temp_dir().join(format!("rm-explorer-moves-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("Shows").join("Monday")).unwrap();
+        std::fs::write(root.join("Shows").join("Monday").join("intro.mp3"), b"x").unwrap();
+        std::fs::write(root.join("a.mp3"), b"a").unwrap();
+        let archive = make_folder(&root, "Archive").path.unwrap();
+        // a folder moves with what's in it; something already there is left out, the rest still moves
+        let r = move_paths(&[root.join("Shows"), root.join("a.mp3"), root.join("gone.mp3")], &archive);
+        assert_eq!(r.done, 2);
+        assert_eq!(r.gone, vec![root.join("Shows"), root.join("a.mp3")], "only what moved");
+        assert_eq!(r.errors.len(), 1);
+        assert!(archive.join("Shows").join("Monday").join("intro.mp3").is_file());
+        assert!(!root.join("Shows").exists());
+        // moving into the folder it is already in changes nothing
+        assert_eq!(move_paths(&[archive.join("a.mp3")], &archive).errors.len(), 0);
+        assert!(archive.join("a.mp3").is_file());
+        // nor into itself or its own sub-folder
+        assert!(move_paths(&[archive.join("Shows")], &archive.join("Shows").join("Monday")).errors[0].contains("into itself"));
+        assert!(!move_paths(&[archive.join("a.mp3")], &root.join("no such folder")).errors.is_empty());
+        assert!(trash_paths(&[root.join("gone.mp3")]).errors[0].contains("no longer there"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     fn row(name: &str) -> PlEntry {
         PlEntry::file(Track { path: PathBuf::from(format!("/music/{name}.mp3")), title: name.into(), ..Default::default() })
