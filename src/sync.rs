@@ -389,12 +389,22 @@ pub fn move_paths(paths: &[PathBuf], dest: &Path) -> FsOpReply {
             // (another drive: copy, then remove the original once the copy is whole)
             if meta.is_dir() {
                 copy_dir(src, &target)?;
-                std::fs::remove_dir_all(src)
+                // (if the original can't be removed, part of it may already be: the whole copy is
+                // kept, never removed, so nothing is lost, and the error says so)
+                std::fs::remove_dir_all(src).map_err(|e| {
+                    std::io::Error::other(format!(
+                        "copied to {}, but the original couldn't be removed, so both are there now ({e})",
+                        target.display()
+                    ))
+                })
             } else {
                 std::fs::copy(src, &target).inspect_err(|_| {
                     let _ = std::fs::remove_file(&target);
                 })?;
-                std::fs::remove_file(src)
+                // (the original stays: the copy goes again, so the file isn't there twice)
+                std::fs::remove_file(src).inspect_err(|_| {
+                    let _ = std::fs::remove_file(&target);
+                })
             }
         });
         match moved {
