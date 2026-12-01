@@ -21,6 +21,9 @@
 //!   POST /api/v1/fs/m3u  {path}            → [M3uRow]
 //!   GET  /api/v1/fs/file?path=             → the file itself
 //!   POST /api/v1/fs/upload?dir=&name=      file bytes → {path}
+//!   POST /api/v1/fs/mkdir {path, name}     → sync::FsOpReply: a new folder in `path`
+//!   POST /api/v1/fs/move {paths, dest}     → sync::FsOpReply: moved into the folder `dest`
+//!   POST /api/v1/fs/trash {paths}          → sync::FsOpReply: moved to the server's Recycle Bin / Trash
 //!   GET  /api/v1/plays                     → {csv}: the play history, for Reports
 //!   GET  /api/v1/listen                    → the on-air mix as an endless MP3 stream (what the app hears)
 //!   POST /api/v1/mic     MP3 bytes         the app's mic, a slice at a time; heard on air until mic/off
@@ -828,6 +831,53 @@ impl Api {
                 list.places.retain(|f| within(&roots, f));
                 list.parent = list.parent.filter(|f| within(&roots, f));
                 json(200, list)
+            }
+            ("/api/v1/fs/mkdir" | "/api/v1/fs/move" | "/api/v1/fs/trash", true) if !(p.edit_playlists || p.jingles || p.settings) => {
+                denied("change the server's files")
+            }
+            ("/api/v1/fs/mkdir", true) => {
+                #[derive(Deserialize)]
+                struct Ask {
+                    path: std::path::PathBuf,
+                    name: String,
+                }
+                let Ok(a) = serde_json::from_slice::<Ask>(body) else { return error(400, "bad request") };
+                if !me.admin && !within(&self.library_roots(), &a.path) {
+                    return denied("make folders outside the library folders");
+                }
+                let r = sync::make_folder(&a.path, &a.name);
+                if let Some(f) = &r.path {
+                    self.core.lock().say(format!("Server: {} made the folder {}", me.name, f.display()));
+                }
+                json(200, r)
+            }
+            ("/api/v1/fs/move" | "/api/v1/fs/trash", true) => {
+                #[derive(Deserialize)]
+                struct Ask {
+                    paths: Vec<std::path::PathBuf>,
+                    #[serde(default)]
+                    dest: std::path::PathBuf,
+                }
+                let Ok(a) = serde_json::from_slice::<Ask>(body) else { return error(400, "bad request") };
+                let trash = path.ends_with("trash");
+                if !me.admin {
+                    // everyone else changes only what is inside the library folders (not the folders themselves)
+                    let roots = self.library_roots();
+                    let inside =
+                        |f: &std::path::Path| std::fs::canonicalize(f).is_ok_and(|c| roots.iter().any(|r| c.starts_with(r) && c != *r));
+                    if !a.paths.iter().all(|f| inside(f)) {
+                        return denied("move or remove anything outside the library folders");
+                    }
+                    if !trash && !within(&roots, &a.dest) {
+                        return denied("move files outside the library folders");
+                    }
+                }
+                let r = if trash { sync::trash_paths(&a.paths) } else { sync::move_paths(&a.paths, &a.dest) };
+                if r.done > 0 {
+                    let what = if trash { "moved to the bin".to_string() } else { format!("moved to {}", a.dest.display()) };
+                    self.core.lock().say(format!("Server: {} {what}: {} item(s)", me.name, r.done));
+                }
+                json(200, r)
             }
             ("/api/v1/fs/expand", true) => {
                 let Ok(mut paths) = serde_json::from_slice::<Vec<std::path::PathBuf>>(body) else { return error(400, "bad request") };
@@ -1914,6 +1964,38 @@ mod tests {
         assert!(dfs.upload(&local, &music.join("..")).is_err(), "uploads stay in the library");
         assert!(dfs.upload(&local, &std::env::temp_dir()).is_err());
         assert!(dfs.upload(&music.join("notes.txt"), &music).unwrap_err().contains("audio files"));
+
+        // the file explorer makes folders, moves things and uses the Recycle Bin (never deleting for good)
+        let ids = music.join("Station IDs");
+        assert_eq!(fs.new_folder(&music, " Station IDs ").path, Some(ids.clone()));
+        assert!(ids.is_dir());
+        assert!(fs.new_folder(&music, "Station IDs").errors[0].contains("already exists"));
+        assert!(!fs.new_folder(&music, "a/b").errors.is_empty());
+        let jingle = music.join("Jingles").join("id.mp3");
+        assert_eq!(fs.move_to(std::slice::from_ref(&jingle), &ids).done, 1);
+        assert!(ids.join("id.mp3").is_file() && !jingle.exists());
+        // a name that's taken isn't replaced
+        std::fs::write(music.join("id.mp3"), b"another").unwrap();
+        let r = fs.move_to(&[ids.join("id.mp3")], &music);
+        assert!(r.done == 0 && r.errors[0].contains("already exists"));
+        assert!(fs.move_to(std::slice::from_ref(&ids), &ids).errors[0].contains("into itself"));
+        // a presenter changes only what is inside the library folders
+        assert!(dfs.new_folder(&std::env::temp_dir(), "x").errors[0].contains("may not"));
+        assert!(dfs.new_folder(&music, "Promos").path.is_some());
+        assert_eq!(dfs.move_to(&[music.join("id.mp3")], &music.join("Jingles")).done, 1);
+        assert!(jingle.is_file());
+        assert!(dfs.move_to(std::slice::from_ref(&outside), &music).errors[0].contains("may not"));
+        assert!(dfs.move_to(std::slice::from_ref(&jingle), &std::env::temp_dir()).errors[0].contains("may not"));
+        assert!(dfs.trash(std::slice::from_ref(&music)).errors[0].contains("may not"), "not the library folder itself");
+        let binned = dfs.trash(std::slice::from_ref(&jingle));
+        assert_eq!(binned.done, 1, "{:?}", binned.errors);
+        assert!(!jingle.exists());
+        // (and out of the test machine's bin again)
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        if let Ok(items) = trash::os_limited::list() {
+            let ours: Vec<_> = items.into_iter().filter(|i| i.original_parent == music.join("Jingles")).collect();
+            let _ = trash::os_limited::purge_all(ours);
+        }
         let _ = std::fs::remove_file(&outside);
         let _ = std::fs::remove_dir_all(&music);
         let _ = std::fs::remove_file(&local);

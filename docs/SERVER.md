@@ -239,7 +239,10 @@ server's folders instead of your computer's. **Upload from this computer…** in
 your computer into the folder shown; files dragged onto the playlist from your computer, and recorded voice
 tracks, are uploaded the same way (you choose the folder). The **File explorer** (a panel, or its own window
 from **Tools → File explorer**) browses the server's folders too, and **All files** shows every file, not only
-audio. **Reports** use the server's play history. **Library cleanup** works on the files of the computer it
+audio. Its **New folder**, **Cut**/**Paste** (or dragging files onto a folder) and **Move to Recycle Bin / Trash**
+work on the server's files; nothing is deleted for good, it goes to the bin of the account RadioMaster Server
+runs as. Accounts that may edit playlists, use jingles or change settings can do this; those that aren't
+administrators only inside the library folders (and not on the library folders themselves). **Reports** use the server's play history. **Library cleanup** works on the files of the computer it
 runs on, so it is only available when you're not connected. Accounts that aren't administrators (or allowed
 to change settings) only see, open and upload into the server's library folders.
 
