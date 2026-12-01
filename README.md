@@ -51,6 +51,16 @@ cd RadioMaster-<version>-linux-x64
 
 It needs ALSA (`libasound2`) and an X11 or Wayland desktop, which desktop distributions already have.
 
+**If the window opens but stays black**, the graphics driver isn't drawing it. Try, in that folder:
+
+```
+./RadioMaster --renderer wgpu        # draw with Vulkan instead of OpenGL
+./RadioMaster --software-render      # draw with the CPU (slower, but works without a graphics driver)
+```
+
+`~/.config/RadioMaster/startup.log` (a hidden folder: Ctrl+H shows it) records the graphics driver and screen
+RadioMaster found at its last start. Please include it when reporting a display problem.
+
 ### First start
 You create the local administrator account, then add your music with **File → Add library folder…**.
 RadioMaster tells you when a new version is out (the button next to the logo); installed copies update

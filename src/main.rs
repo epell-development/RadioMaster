@@ -26,6 +26,7 @@ mod recorder;
 mod remote;
 mod report;
 mod scheduler;
+mod startlog;
 mod stream;
 mod theme;
 mod tls;
@@ -42,7 +43,44 @@ pub fn app_icon() -> Option<eframe::egui::IconData> {
 }
 use std::{sync::Arc, thread, time::Duration};
 
+/// How the window draws, from `--renderer glow|wgpu` or RADIOMASTER_RENDERER (wgpu is Linux only).
+fn renderer_choice(args: &[String]) -> eframe::Renderer {
+    let named = args
+        .iter()
+        .position(|a| a == "--renderer")
+        .and_then(|i| args.get(i + 1).cloned())
+        .or_else(|| args.iter().find_map(|a| a.strip_prefix("--renderer=").map(str::to_string)))
+        .or_else(|| std::env::var("RADIOMASTER_RENDERER").ok())
+        .unwrap_or_default()
+        .to_lowercase();
+    #[cfg(target_os = "linux")]
+    if named == "wgpu" || named == "vulkan" {
+        return eframe::Renderer::Wgpu;
+    }
+    if !named.is_empty() && named != "glow" && named != "opengl" {
+        eprintln!("--renderer {named}: not available here, using OpenGL (glow)");
+    }
+    eframe::Renderer::Glow
+}
+
 fn main() -> eframe::Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!("RadioMaster {}\n", updater::CURRENT);
+        println!("  --software-render   draw with the CPU (Mesa llvmpipe) instead of the graphics driver");
+        #[cfg(target_os = "linux")]
+        println!("  --renderer wgpu     draw with Vulkan (wgpu) instead of OpenGL, for a black window");
+        println!("  --renderer glow     draw with OpenGL (the default)");
+        println!("\nstartup.log in the settings folder records the graphics driver and screen it found.");
+        return Ok(());
+    }
+    if args.iter().any(|a| a == "--software-render") {
+        // read by Mesa when the OpenGL driver loads, so it has to be set before the window is made
+        std::env::set_var("LIBGL_ALWAYS_SOFTWARE", "1");
+    }
+    let renderer = renderer_choice(&args);
+    startlog::begin();
+    startlog::log(&format!("renderer asked for: {renderer}"));
     // release builds have no console window: keep a record of any crash
     std::panic::set_hook(Box::new(|info| {
         let msg = format!("{} RadioMaster crashed: {info}\n", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"));
@@ -85,6 +123,17 @@ fn main() -> eframe::Result<()> {
     }
     // vsync off: with Additional windows open, each window would otherwise wait for its own screen refresh
     // in turn and the whole UI would slow down. egui only redraws when something changes, so this costs nothing.
-    let opts = eframe::NativeOptions { viewport, vsync: false, ..Default::default() };
-    eframe::run_native("RadioMaster", opts, Box::new(move |cc| Ok(Box::new(app::App::new(cc, core)))))
+    let opts = eframe::NativeOptions { viewport, vsync: false, renderer, ..Default::default() };
+    let result = eframe::run_native(
+        "RadioMaster",
+        opts,
+        Box::new(move |cc| {
+            startlog::graphics(cc);
+            Ok(Box::new(app::App::new(cc, core)))
+        }),
+    );
+    if let Err(e) = &result {
+        startlog::log(&format!("the window could not start: {e}"));
+    }
+    result
 }

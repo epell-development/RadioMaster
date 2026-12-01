@@ -4299,6 +4299,7 @@ impl eframe::App for App {
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         crate::theme::fit_zoom(ctx, self.workzones.scale_mode);
+        crate::startlog::frame(ctx);
         // redraw ~10×/s while audio is moving (VU meters, elapsed time), ~3×/s when idle (the clock)
         // (once a second while minimized with no Additional windows: nothing is on screen, and playback
         // runs on its own threads)
