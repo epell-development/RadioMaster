@@ -113,6 +113,8 @@ enum Dlg {
     /// file explorer listing: (panel key, folder asked for, listing)
     /// a file explorer's folder listing: panel key, folder, search, the list
     FolderList(String, PathBuf, String, crate::playout::sync::FsList),
+    /// a file explorer change finished: what was done ("Moved", …), how it went
+    FileOp(&'static str, crate::playout::sync::FsOpReply),
     /// sound card outputs, inputs, and the default output
     Devices(Vec<String>, Vec<String>, Option<String>),
     /// the play history for Reports
@@ -338,6 +340,20 @@ pub struct App {
     fx_all: std::collections::HashSet<String>,
     /// explorer folders being listed or searched in the background (panel key → folder, search)
     fx_loading: HashMap<String, (PathBuf, String)>,
+    /// the rows picked in each explorer (by panel key), and the one a Shift+click counts from
+    fx_sel: HashMap<String, (std::collections::HashSet<PathBuf>, Option<PathBuf>)>,
+    /// files and folders cut in an explorer, to move with Paste (on the server?)
+    fx_cut: Option<(bool, Vec<PathBuf>)>,
+    /// the name being typed for a new folder (by panel key)
+    fx_new: HashMap<String, String>,
+    /// "Move these to the Recycle Bin?" waiting for a yes (panel key, items)
+    fx_trash: Option<(String, Vec<PathBuf>)>,
+    /// what an explorer is dragging (a drop on a folder moves it there)
+    fx_drag: Vec<PathBuf>,
+    /// how the last new folder / move / Recycle Bin went (error?, text)
+    fx_note: Option<(bool, String)>,
+    /// a file change running in the background
+    fx_busy: bool,
     aux_spawn: HashMap<u64, ([f32; 2], Option<[f32; 2]>)>,
     /// where each popped-out tool window was first placed (see `aux_spawn`)
     tool_spawn: HashMap<ToolWin, ([f32; 2], Option<[f32; 2]>)>,
@@ -887,6 +903,13 @@ impl App {
             fx_search: HashMap::new(),
             fx_loading: HashMap::new(),
             fx_all: Default::default(),
+            fx_sel: HashMap::new(),
+            fx_cut: None,
+            fx_new: HashMap::new(),
+            fx_trash: None,
+            fx_drag: vec![],
+            fx_note: None,
+            fx_busy: false,
             aux_spawn: HashMap::new(),
             tool_spawn: HashMap::new(),
             pop_out_supported: true,
@@ -1093,6 +1116,34 @@ impl App {
                         core.say("No audio files in that folder");
                     }
                     self.insert_rows_at(core, tab, at, rows);
+                }
+                Dlg::FileOp(what, r) => {
+                    self.fx_busy = false;
+                    // what moved or went to the bin is no longer picked or cut (what failed still is)
+                    for (sel, _) in self.fx_sel.values_mut() {
+                        sel.retain(|s| !r.gone.contains(s));
+                    }
+                    if let Some((_, c)) = &mut self.fx_cut {
+                        c.retain(|s| !r.gone.contains(s));
+                    }
+                    if self.fx_cut.as_ref().is_some_and(|(_, c)| c.is_empty()) {
+                        self.fx_cut = None;
+                    }
+                    // every explorer lists its folder again
+                    self.fx_list.clear();
+                    for e in &r.errors {
+                        core.say(format!("{} {e}", tr("File explorer:")));
+                    }
+                    self.fx_note = Some(match (r.done, r.errors.len()) {
+                        (_, 0) => match &r.path {
+                            Some(f) => {
+                                (false, format!("{what} {}", f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()))
+                            }
+                            None => (false, format!("{what} {}", panes::items_text(r.done))),
+                        },
+                        (0, 1) => (true, r.errors[0].clone()),
+                        (_, n) => (true, format!("{what} {} · {n} {}", panes::items_text(r.done), tr("couldn't be (see the log)"))),
+                    });
                 }
                 Dlg::FolderList(key, mut dir, query, list) => {
                     // (only when it's the one asked for last: an older answer can arrive late)
