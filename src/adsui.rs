@@ -25,6 +25,19 @@ pub(super) struct AdsUi {
     pub new_time: (u32, u32),
     /// minutes or hours for "every N"
     pub hours_unit: bool,
+    /// minute past the hour to add to an "every hour at" rule
+    pub new_min: u32,
+}
+
+/// Pick another rule (by id, 0 = none) to play before or after this one.
+fn rule_combo(ui: &mut egui::Ui, salt: impl std::hash::Hash, id: &mut u64, rules: &[(u64, String)]) {
+    let shown = rules.iter().find(|(r, _)| r == id).map(|(_, n)| n.clone()).unwrap_or_else(|| tr("nothing").to_string());
+    egui::ComboBox::from_id_salt(salt).selected_text(shown).width(220.0).show_ui(ui, |ui| {
+        ui.selectable_value(id, 0, tr("nothing"));
+        for (r, n) in rules {
+            ui.selectable_value(id, *r, n);
+        }
+    });
 }
 
 /// Toggle buttons for Monday … Sunday, plus "every day" / "weekdays" shortcuts.
@@ -94,6 +107,7 @@ impl App {
         // ---- the rules
         let mut add: Option<bool> = None;
         let mut add_break = false;
+        let mut add_hourly = false;
         let mut act: Option<(&str, usize)> = None;
         egui::SidePanel::left("ads_rule_list").resizable(true).default_width(330.0).width_range(240.0..=520.0).show_inside(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -103,6 +117,13 @@ impl App {
                     .clicked()
                 {
                     add_break = true;
+                }
+                if ui
+                    .button(tr("➕ Breaks every hour"))
+                    .on_hover_text(tr("Ad breaks at set minutes past every hour, e.g. :10 and :40, at the song change nearest the time"))
+                    .clicked()
+                {
+                    add_hourly = true;
                 }
                 if ui.button(tr("➕ Advert rule")).clicked() {
                     add = Some(true);
@@ -182,6 +203,11 @@ impl App {
             core.cfg.ad_rules.push(AdRule::new_break(id, (next_hour, 0)));
             self.ads.sel = Some(id);
         }
+        if add_hourly {
+            let id = core.cfg.new_rule_id();
+            core.cfg.ad_rules.push(AdRule::new_hourly_breaks(id, vec![10, 40], 5));
+            self.ads.sel = Some(id);
+        }
         if let Some((what, i)) = act {
             self.rule_action(core, what, i);
         }
@@ -245,6 +271,9 @@ impl App {
                 (a.id, a.label(), a.path.clone(), state)
             })
             .collect();
+        // the other rules, to open or close this one
+        let this_id = core.cfg.ad_rules[i].id;
+        let others: Vec<(u64, String)> = core.cfg.ad_rules.iter().filter(|x| x.id != this_id).map(|x| (x.id, x.name.clone())).collect();
         let r = &mut core.cfg.ad_rules[i];
         let mut act: Option<&str> = None;
         ui.horizontal(|ui| {
@@ -334,7 +363,32 @@ impl App {
                 ui.radio_value(&mut r.pick, RotPick::All, tr("all of them"));
             });
             ui.end_row();
+            if r.adverts {
+                for (label, which, salt) in
+                    [(tr("Open with"), &mut r.open_rule, "rule_open"), (tr("Close with"), &mut r.close_rule, "rule_close")]
+                {
+                    ui.label(label);
+                    rule_combo(ui, (salt, this_id), which, &others);
+                    ui.end_row();
+                }
+            }
+            ui.label(tr("Length"));
+            ui.horizontal(|ui| {
+                ui.label(tr("at most about"));
+                ui.add(egui::DragValue::new(&mut r.max_mins).range(0..=60));
+                ui.label(tr("minutes (0 = no limit)"));
+            })
+            .response
+            .on_hover_text(tr("Opener and closer included. Adverts that don't fit wait for the next break."));
+            ui.end_row();
         });
+        if r.adverts && (r.open_rule != 0 || r.close_rule != 0) {
+            ui.label(
+                RichText::new(tr("A jingle rule used only here can be switched off, so it doesn't play on its own as well."))
+                    .small()
+                    .color(GRAY),
+            );
+        }
         ui.add_space(8.0);
 
         // ---- 2. how often
@@ -370,8 +424,34 @@ impl App {
             });
         });
         ui.horizontal_wrapped(|ui| {
-            ui.radio_value(&mut r.trigger, Trigger::Times, tr("At"));
-            ui.add_enabled_ui(r.trigger == Trigger::Times, |ui| {
+            let hourly = r.trigger == Trigger::Times && r.hourly;
+            if ui.radio(hourly, tr("Every hour at")).clicked() {
+                (r.trigger, r.hourly) = (Trigger::Times, true);
+            }
+            ui.add_enabled_ui(hourly, |ui| {
+                let mut mdel = None;
+                for (k, m) in r.minutes.iter().enumerate() {
+                    if ui.button(format!(":{m:02}  ✖")).on_hover_text(tr("Remove this time")).clicked() {
+                        mdel = Some(k);
+                    }
+                }
+                if let Some(k) = mdel {
+                    r.minutes.remove(k);
+                }
+                let m = &mut self.ads.new_min;
+                ui.add(egui::DragValue::new(m).range(0..=59).custom_formatter(|v, _| format!(":{:02}", v as u32)));
+                if ui.button(tr("➕ Add time")).clicked() && !r.minutes.contains(m) {
+                    r.minutes.push(*m);
+                    r.minutes.sort();
+                }
+            });
+        });
+        ui.horizontal_wrapped(|ui| {
+            let set_times = r.trigger == Trigger::Times && !r.hourly;
+            if ui.radio(set_times, tr("At")).clicked() {
+                (r.trigger, r.hourly) = (Trigger::Times, false);
+            }
+            ui.add_enabled_ui(set_times, |ui| {
                 let mut tdel = None;
                 for (k, (h, m)) in r.times.iter().enumerate() {
                     if ui.button(format!("{h:02}:{m:02}  ✖")).on_hover_text(tr("Remove this time")).clicked() {
@@ -392,10 +472,18 @@ impl App {
             });
         });
         if r.trigger != Trigger::Songs {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(tr("When the time comes"));
-                ui.radio_value(&mut r.interrupt, false, tr("wait for the song on air to end"));
-                ui.radio_value(&mut r.interrupt, true, tr("interrupt the song on air"));
+                if ui.radio(!r.interrupt && !r.nearest, tr("wait for the song on air to end")).clicked() {
+                    (r.interrupt, r.nearest) = (false, false);
+                }
+                let clock = r.trigger == Trigger::Times || r.on_clock;
+                if clock && ui.radio(!r.interrupt && r.nearest, tr("start at the nearest song change")).clicked() {
+                    (r.interrupt, r.nearest) = (false, true);
+                }
+                if ui.radio(r.interrupt, tr("interrupt the song on air")).clicked() {
+                    r.interrupt = true;
+                }
             });
             if r.interrupt {
                 ui.horizontal(|ui| {
@@ -409,7 +497,8 @@ impl App {
             RichText::new(match r.trigger {
                 Trigger::Songs => tr("Added straight after the song that starts."),
                 _ if r.interrupt => tr("The song on air fades out and the break starts on time. A countdown lets the presenter play it now, snooze it or skip it."),
-                _ => tr("Queued after the song on air when the time comes (the song isn't cut)."),
+                _ if r.starts_nearest() => tr("Starts between two songs, at the song change nearest the time (it can be a little early). The songs after it, scheduled ones and requests too, move back; none are dropped."),
+                _ => tr("Queued after the song on air when the time comes (the song isn't cut). The songs after it move back; none are dropped."),
             })
             .small()
             .color(GRAY),
