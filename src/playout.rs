@@ -25,6 +25,10 @@ use std::{
     time::Instant,
 };
 
+/// How close to the end of a song a break set to "the nearest song change" is decided: late
+/// enough that the song's length is known, early enough to queue it before the mix.
+const NEAREST_LOOKAHEAD_SECS: f32 = 20.0;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PlayState {
     Stopped,
@@ -2339,11 +2343,17 @@ impl Playout {
             .filter(|r| !r.cuts_in() && self.rule_fired.get(&r.id) != Some(&key) && r.due_now(&now, self.rule_last.get(&r.id).copied()))
             .map(|r| r.id)
             .collect();
+        // rules due in the same minute play in list order, one after the other
+        let mut after = self.current;
         for id in queue {
             self.rule_fired.insert(id, key.clone());
             self.rule_last.insert(id, now);
-            self.fire_rule(id, None);
+            let n = self.fire_rule(id, after);
+            if n > 0 {
+                after = Some(after.map_or(n - 1, |a| a + n));
+            }
         }
+        self.nearest_breaks(now, after);
 
         // cutting in: look ahead over the countdown for the next minute the rule is due
         let minute = now.with_second(0).and_then(|t| t.with_nanosecond(0)).unwrap_or(now);
@@ -2388,6 +2398,65 @@ impl Playout {
             self.breaks = wait;
             for b in due {
                 self.start_break(b);
+            }
+        }
+    }
+
+    /// Rules that start at the song change nearest their time: near the end of the song on air,
+    /// fire a break that falls due during the next song when its time is nearer the end of this
+    /// song than the end of the next one. It goes in straight after the song on air, so the
+    /// songs after it (scheduled ones and requests) are pushed back, not dropped.
+    fn nearest_breaks(&mut self, now: DateTime<Local>, mut after: Option<usize>) {
+        use chrono::Timelike;
+        if self.state != PlayState::Playing || self.wait_until.is_some() || self.triggered_next || self.stop_after {
+            return;
+        }
+        let Some(c) = self.current else { return };
+        let song = |e: &PlEntry| e.is_file() && !self.is_rule_file(&e.track.path);
+        if !self.playlist.get(c).is_some_and(song) || self.status.total <= 0.0 {
+            return;
+        }
+        // the next song (what follows a break that's already queued doesn't count)
+        let Some(next_len) = self.playlist.get(c + 1).filter(|e| song(e)).map(|e| e.est_secs()).filter(|l| *l > 0.0) else {
+            return;
+        };
+        // where this song hands over to the next one
+        let change = match self.active_cues {
+            Some(q) if q.mix < q.cue_out - 0.01 => q.mix,
+            _ => self.status.total - self.cfg.crossfade_secs.max(0.0),
+        };
+        let left = change - self.status.pos;
+        if !(0.0..=NEAREST_LOOKAHEAD_SECS).contains(&left) {
+            return;
+        }
+        let ms = |s: f32| CDur::milliseconds((s * 1000.0) as i64);
+        let end = now + ms(left);
+        let next_end = end + ms(next_len);
+        let key_of = |t: &DateTime<Local>| t.format("%Y%m%d%H%M").to_string();
+        let mut early = vec![];
+        for r in self.cfg.ad_rules.iter().filter(|r| r.starts_nearest()) {
+            let last = self.rule_last.get(&r.id).copied();
+            // the first minute the rule is due after this song ends, within the next song
+            let Some(mut t) = end.with_second(0).and_then(|t| t.with_nanosecond(0)) else { continue };
+            if t < end {
+                t += CDur::minutes(1);
+            }
+            while t <= next_end {
+                if r.due_now(&t, last) {
+                    if self.rule_fired.get(&r.id) != Some(&key_of(&t)) && t - end < next_end - t {
+                        early.push((r.id, t));
+                    }
+                    break;
+                }
+                t += CDur::minutes(1);
+            }
+        }
+        for (id, t) in early {
+            self.rule_fired.insert(id, key_of(&t));
+            self.rule_last.insert(id, t);
+            let n = self.fire_rule(id, after.or(Some(c)));
+            if n > 0 {
+                after = Some(after.unwrap_or(c) + n);
             }
         }
     }
@@ -2439,8 +2508,32 @@ impl Playout {
         self.queue_rule(k, picked, after)
     }
 
-    /// The files rule `k` plays this time (empty, with a message, when it has none).
+    /// The files rule `k` plays this time (empty, with a message, when it has none): its opener,
+    /// its own files (kept to about `max_mins` with the opener and closer) and its closer.
     fn pick_rule(&mut self, k: usize) -> Vec<PathBuf> {
+        let r = &self.cfg.ad_rules[k];
+        let (id, max_mins) = (r.id, r.max_mins);
+        let other = |rid: u64| (rid != 0 && rid != id).then(|| self.cfg.ad_rules.iter().position(|x| x.id == rid)).flatten();
+        let (open, close) = (other(r.open_rule), other(r.close_rule));
+        let open = open.map(|j| self.pick_own(j, None)).unwrap_or_default();
+        let close = close.map(|j| self.pick_own(j, None)).unwrap_or_default();
+        let budget = (max_mins > 0).then(|| max_mins as f32 * 60.0 - self.files_secs(&open) - self.files_secs(&close));
+        let own = self.pick_own(k, budget);
+        if own.is_empty() {
+            return vec![];
+        }
+        open.into_iter().chain(own).chain(close).collect()
+    }
+
+    /// How long these files play, in seconds (as far as their tags say).
+    fn files_secs(&self, files: &[PathBuf]) -> f32 {
+        files.iter().map(|p| self.entry_for(p).est_secs()).sum()
+    }
+
+    /// Rule `k`'s own files this time. With a `budget` (seconds) they stop once the next one
+    /// wouldn't fit (at least one plays); "all of them" then carries on from the first one left
+    /// out next time, so every advert gets its turn.
+    fn pick_own(&mut self, k: usize, budget: Option<f32>) -> Vec<PathBuf> {
         use crate::config::RotPick;
         let r = self.cfg.ad_rules[k].clone();
         let pool = self.rule_pool(&r);
@@ -2448,17 +2541,34 @@ impl Playout {
             self.say(format!("{}: nothing to play (check its folder / files)", r.name));
             return vec![];
         }
-        let want = (r.count.max(1) as usize).min(pool.len());
-        let picked: Vec<PathBuf> = match r.pick {
+        let n = pool.len();
+        let start = r.next % n;
+        let rotated = |want: usize| -> Vec<PathBuf> { (0..want).map(|j| pool[(start + j) % n].clone()).collect() };
+        let cands: Vec<PathBuf> = match r.pick {
+            RotPick::All if budget.is_some() => rotated(n),
             RotPick::All => pool.clone(),
-            RotPick::Random => pool.choose_multiple(&mut rand::thread_rng(), want).cloned().collect(),
-            RotPick::InOrder => {
-                let start = r.next % pool.len();
-                let v: Vec<PathBuf> = (0..want).map(|j| pool[(start + j) % pool.len()].clone()).collect();
-                self.cfg.ad_rules[k].next = (start + want) % pool.len();
+            RotPick::Random => pool.choose_multiple(&mut rand::thread_rng(), (r.count.max(1) as usize).min(n)).cloned().collect(),
+            RotPick::InOrder => rotated((r.count.max(1) as usize).min(n)),
+        };
+        let picked = match budget {
+            Some(b) => {
+                let mut used = 0.0;
+                let mut v = vec![];
+                for p in cands {
+                    let d = self.entry_for(&p).est_secs();
+                    if !v.is_empty() && used + d > b {
+                        break;
+                    }
+                    used += d;
+                    v.push(p);
+                }
                 v
             }
+            None => cands,
         };
+        if r.pick == RotPick::InOrder || r.pick == RotPick::All && budget.is_some() {
+            self.cfg.ad_rules[k].next = (start + picked.len()) % n;
+        }
         picked
     }
 
@@ -3613,6 +3723,96 @@ mod tests {
         assert!(p.breaks.is_empty());
         p.timed_rules(at(16, 0, 0));
         assert_eq!(p.playlist.len(), 5);
+    }
+
+    /// Real files (rules only play files that exist) with the lengths the library gives them.
+    fn timed_files(p: &mut Playout, dir: &str, files: &[(&str, f32)]) -> Vec<String> {
+        let dir = std::env::temp_dir().join(dir);
+        let _ = std::fs::create_dir_all(&dir);
+        files
+            .iter()
+            .map(|(name, secs)| {
+                let f = dir.join(format!("{name}.wav"));
+                crate::engine::write_wav(&f, &vec![0.0; 441 * 2], 2, 44100).unwrap();
+                p.lib_index.insert(f.clone(), p.library.len());
+                p.library.push(Track { path: f.clone(), title: name.to_string(), duration: *secs, ..Default::default() });
+                f.to_string_lossy().to_string()
+            })
+            .collect()
+    }
+
+    fn titles(p: &Playout) -> Vec<String> {
+        p.playlist.iter().map(|e| e.track.title.clone()).collect()
+    }
+
+    #[test]
+    fn hourly_breaks_open_close_and_keep_to_their_length() {
+        use crate::config::{AdRule, RotPick};
+        let mut p = playout();
+        let sj = timed_files(&mut p, "rm_test_hourly_sj", &[("SJ", 10.0)]);
+        let lj = timed_files(&mut p, "rm_test_hourly_lj", &[("LJ", 10.0)]);
+        let ads = timed_files(&mut p, "rm_test_hourly_ads", &[("ad1", 60.0), ("ad2", 120.0), ("ad3", 90.0), ("ad4", 60.0)]);
+        let jingle = |id: u64, files: Vec<String>| AdRule { id, name: format!("J{id}"), enabled: false, files, ..Default::default() };
+        let mut brk = AdRule::new_hourly_breaks(1, vec![10, 40], 5);
+        (brk.use_ad_list, brk.files, brk.pick, brk.open_rule, brk.close_rule) = (false, ads, RotPick::All, 2, 3);
+        p.cfg.ad_rules = vec![brk, jingle(2, sj), jingle(3, lj)];
+        assert!(p.cfg.ad_rules[0].summary().contains("every hour at :10, :40"));
+
+        // songs the station manager scheduled, and a listener request
+        for name in ["on air", "scheduled 1", "request", "scheduled 2"] {
+            p.playlist.push(file(name, 200.0));
+        }
+        p.current = Some(0);
+        let at = |h, m, s| Local.with_ymd_and_hms(2026, 12, 10, h, m, s).unwrap();
+        p.timed_rules(at(5, 10, 0));
+        assert_eq!(p.playlist.len(), 4, "not before 06:00");
+        p.timed_rules(at(7, 9, 0));
+        assert_eq!(p.playlist.len(), 4);
+        p.timed_rules(at(7, 10, 0));
+        // opener, adverts up to 5 min (10 + 60 + 120 + 90 + 10 = 290 s; ad4 would make it 350 s), closer
+        assert_eq!(titles(&p), ["on air", "SJ", "ad1", "ad2", "ad3", "LJ", "scheduled 1", "request", "scheduled 2"]);
+        p.timed_rules(at(7, 10, 30));
+        assert_eq!(p.playlist.len(), 9, "once at :10");
+        // the advert left out goes first next time
+        p.timed_rules(at(7, 40, 0));
+        assert_eq!(&titles(&p)[1..6], ["SJ", "ad4", "ad1", "ad2", "LJ"]);
+        assert_eq!(p.playlist.len(), 14, "nothing scheduled or requested is dropped");
+        assert_eq!(&titles(&p)[11..], ["scheduled 1", "request", "scheduled 2"]);
+    }
+
+    #[test]
+    fn breaks_start_at_the_nearest_song_change() {
+        use crate::config::AdRule;
+        let mut p = playout();
+        let ads = timed_files(&mut p, "rm_test_nearest", &[("ad", 30.0)]);
+        let mut brk = AdRule::new_hourly_breaks(1, vec![10], 0);
+        (brk.use_ad_list, brk.files) = (false, ads);
+        p.cfg.ad_rules = vec![brk];
+        p.cfg.crossfade_secs = 0.0;
+        for name in ["on air", "next", "after"] {
+            p.playlist.push(file(name, 240.0));
+        }
+        p.current = Some(0);
+        p.state = PlayState::Playing;
+        p.status.total = 240.0;
+        let at = |h, m, s| Local.with_ymd_and_hms(2026, 12, 10, h, m, s).unwrap();
+
+        // the song on air ends at 08:09:00 and the next one would end at 08:13:00: 08:10 is nearer
+        // to 08:09, so the break goes in now, before the next song
+        p.status.pos = 230.0;
+        p.timed_rules(at(8, 8, 50));
+        assert_eq!(titles(&p), ["on air", "ad", "next", "after"]);
+        p.timed_rules(at(8, 10, 0));
+        assert_eq!(p.playlist.len(), 4, "not again when the time comes");
+
+        // ends at 09:07:00, next one at 09:11:00: 09:10 is nearer the end of the next song, so it waits
+        p.current = Some(2);
+        p.playlist.push(file("later", 240.0));
+        p.timed_rules(at(9, 6, 50));
+        assert_eq!(p.playlist.len(), 5);
+        // …and goes in after the song on air when the time comes, as usual
+        p.timed_rules(at(9, 10, 0));
+        assert_eq!(titles(&p), ["on air", "ad", "next", "ad", "after", "later"]);
     }
 
     #[test]

@@ -326,6 +326,21 @@ pub struct AdRule {
     pub on_clock: bool,
     /// (hour, minute) for `Trigger::Times`
     pub times: Vec<(u32, u32)>,
+    /// `Trigger::Times`: go off at `minutes` past every hour (within the rule's hours) instead of
+    /// at the set `times`
+    pub hourly: bool,
+    /// minutes past the hour for `hourly`, e.g. 10 and 40
+    pub minutes: Vec<u32>,
+    /// queued at a set time: start at the song change nearest the time, which may be a little
+    /// before it, instead of after the song on air when the time comes
+    pub nearest: bool,
+    /// another rule (a jingle) played before this one's files: 0 = none
+    pub open_rule: u64,
+    /// another rule (a jingle) played after this one's files: 0 = none
+    pub close_rule: u64,
+    /// keep the whole break (opener and closer included) to about this many minutes: adverts that
+    /// don't fit wait for the next break (0 = no limit)
+    pub max_mins: u32,
     /// adverts: take them from the Adverts list (each with its own dates and days)
     pub use_ad_list: bool,
     /// with `use_ad_list`: play only the adverts in `ad_ids` instead of every advert in the list
@@ -371,6 +386,12 @@ impl Default for AdRule {
             every_mins: 30,
             on_clock: true,
             times: vec![(12, 0)],
+            hourly: false,
+            minutes: vec![10, 40],
+            nearest: false,
+            open_rule: 0,
+            close_rule: 0,
+            max_mins: 0,
             use_ad_list: false,
             ad_choose: false,
             ad_ids: vec![],
@@ -427,18 +448,40 @@ impl AdRule {
         }
     }
 
+    /// Ad breaks at `minutes` past every hour within `from_hour`–`to_hour` (e.g. :10 and :40,
+    /// 06:00–24:00), starting at the song change nearest the time and kept to about `max_mins`.
+    pub fn new_hourly_breaks(id: u64, minutes: Vec<u32>, max_mins: u32) -> AdRule {
+        AdRule {
+            name: "Hourly ad breaks".into(),
+            hourly: true,
+            minutes,
+            nearest: true,
+            max_mins,
+            from_hour: 6,
+            to_hour: 0,
+            ..AdRule::new_break(id, (0, 0))
+        }
+    }
+
+    /// The set times, or with `hourly` the minutes past every hour, as (hour, minute), sorted.
+    fn set_times(&self) -> Vec<(u32, u32)> {
+        let mut t: Vec<(u32, u32)> = if self.hourly {
+            (0..24).flat_map(|h| self.minutes.iter().filter(|&&m| m < 60).map(move |&m| (h, m))).collect()
+        } else {
+            self.times.clone()
+        };
+        t.sort();
+        t.dedup();
+        t
+    }
+
     /// The times of day (hour, minute) the rule goes off, within its hours: set times, or every N
     /// minutes on the clock. `None` when it isn't tied to the clock (after N songs, or N minutes
     /// after the last time).
     pub fn clock_times(&self) -> Option<Vec<(u32, u32)>> {
         let ok = |h: u32| hours_ok(self.from_hour, self.to_hour, h);
         match self.trigger {
-            Trigger::Times => {
-                let mut t: Vec<(u32, u32)> = self.times.iter().copied().filter(|&(h, _)| ok(h)).collect();
-                t.sort();
-                t.dedup();
-                Some(t)
-            }
+            Trigger::Times => Some(self.set_times().into_iter().filter(|&(h, _)| ok(h)).collect()),
             Trigger::Minutes if self.on_clock => {
                 let n = self.every_mins.max(1) as usize;
                 Some((0..24 * 60).step_by(n).map(|m| (m as u32 / 60, m as u32 % 60)).filter(|&(h, _)| ok(h)).collect())
@@ -455,6 +498,7 @@ impl AdRule {
         }
         match self.trigger {
             Trigger::Songs => false,
+            Trigger::Times if self.hourly => self.minutes.contains(&now.minute()),
             Trigger::Times => self.times.iter().any(|&(h, m)| h == now.hour() && m == now.minute()),
             Trigger::Minutes => {
                 let n = self.every_mins.max(1) as i64;
@@ -477,6 +521,11 @@ impl AdRule {
         self.interrupt && self.trigger != Trigger::Songs
     }
 
+    /// Queued at a clock time, starting at the song change nearest it (see `nearest`).
+    pub fn starts_nearest(&self) -> bool {
+        self.nearest && !self.cuts_in() && (self.trigger == Trigger::Times || self.trigger == Trigger::Minutes && self.on_clock)
+    }
+
     /// One line saying what the rule does, e.g. "1 random jingle after every 4 songs".
     pub fn summary(&self) -> String {
         let what = if self.adverts { "advert" } else { "jingle" };
@@ -496,6 +545,13 @@ impl AdRule {
                     format!("{m} minutes")
                 };
                 format!("every {every}{}", if self.on_clock { " (on the clock)" } else { "" })
+            }
+            Trigger::Times if self.hourly => {
+                let mut m: Vec<u32> = self.minutes.clone();
+                m.sort();
+                m.dedup();
+                let t: Vec<String> = m.iter().map(|m| format!(":{m:02}")).collect();
+                format!("every hour at {}", if t.is_empty() { "—".to_string() } else { t.join(", ") })
             }
             Trigger::Times => {
                 let t: Vec<String> = self.times.iter().map(|(h, m)| format!("{h:02}:{m:02}")).collect();
@@ -518,7 +574,14 @@ impl AdRule {
             ));
         }
         let limits = if limits.is_empty() { String::new() } else { format!(" · {}", limits.join(" · ")) };
-        let cut = if self.cuts_in() { ", cutting in" } else { "" };
+        let cut = if self.cuts_in() {
+            ", cutting in"
+        } else if self.starts_nearest() {
+            ", at the nearest song change"
+        } else {
+            ""
+        };
+        let limits = if self.max_mins > 0 { format!(" · about {} min{limits}", self.max_mins) } else { limits };
         if self.is_break() && self.pick == RotPick::All {
             let n = self.ad_ids.len();
             return format!("{n} advert{} one after the other {when}{cut}{limits}", if n == 1 { "" } else { "s" });
