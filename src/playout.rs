@@ -1449,9 +1449,11 @@ impl Playout {
             self.artist_plays.insert(t.artist.trim().to_lowercase(), now);
         }
         self.plays_dirty = true;
+        let advert =
+            crate::plugin_ads::advert_for(&self.cfg, &t.path).map(|a| json!({ "id": a.id, "name": a.name, "advertiser": a.advertiser }));
         let data = json!({
             "title": t.title, "artist": t.artist, "album": t.album, "genre": t.genre, "year": t.year,
-            "path": t.path.to_string_lossy(), "duration": t.duration, "text": text,
+            "path": t.path.to_string_lossy(), "duration": t.duration, "text": text, "kind": kind, "advert": advert,
         });
         self.plugin_event("track_started", data);
         true
@@ -1501,6 +1503,33 @@ impl Playout {
                 };
                 let next = text("at") != "end";
                 self.with_tab(tab, |p| if next { p.insert_next(paths) } else { p.add_paths(paths) });
+            }
+            what @ ("advert" | "remove_advert" | "ad_break" | "remove_ad_break") => {
+                use crate::plugin_ads as pa;
+                let done = match what {
+                    "advert" => pa::set_advert(&mut self.cfg, m),
+                    "remove_advert" => pa::remove_advert(&mut self.cfg, m),
+                    "ad_break" => pa::set_break(&mut self.cfg, m),
+                    _ => pa::remove_break(&mut self.cfg, m),
+                };
+                let data = match done {
+                    Ok(d) => {
+                        let verb = if d.get("removed").is_some() { "removed" } else { "saved" };
+                        let kind = if what.ends_with("advert") { "advert" } else { "ad break" };
+                        self.say(format!("{name}: {kind} {verb}: {}", d["name"].as_str().unwrap_or_default()));
+                        if self.link.is_none() && !cfg!(test) {
+                            self.cfg.save();
+                        }
+                        d
+                    }
+                    Err(e) => {
+                        self.say(format!("{name}: {what}: {e}"));
+                        json!({ "error": e })
+                    }
+                };
+                if let Some(request) = m.get("request") {
+                    self.plugins.send(id, "reply", json!({ "request": request, "what": what, "data": data }), &off);
+                }
             }
             other => self.say(format!("{name}: unknown message \"{other}\"")),
         }
@@ -1594,6 +1623,9 @@ impl Playout {
                 .collect::<Vec<_>>()),
             "templates" => json!(self.cfg.templates.iter().map(|t| t.name.clone()).collect::<Vec<_>>()),
             "rules" => json!(self.cfg.ad_rules.iter().map(|r| r.name.clone()).collect::<Vec<_>>()),
+            "adverts" => crate::plugin_ads::adverts(&self.cfg),
+            "ad_breaks" => crate::plugin_ads::breaks(&self.cfg),
+            "ad_plays" => crate::plugin_ads::plays(&self.cfg, &crate::plays::load(), m).unwrap_or_else(|e| json!({ "error": e })),
             "library" => {
                 // {"search": "words"}: up to 200 tracks whose artist, title, album or genre has every word
                 let words: Vec<String> = m
@@ -1615,7 +1647,7 @@ impl Playout {
                     .map(|t| json!({ "title": t.title, "artist": t.artist, "album": t.album, "genre": t.genre, "year": t.year, "path": t.path.to_string_lossy(), "duration": t.duration }))
                     .collect::<Vec<_>>())
             }
-            _ => json!({ "error": format!("unknown \"what\": {what} (status, playlist, playlists, history, carts, encoders, templates, rules, library)") }),
+            _ => json!({ "error": format!("unknown \"what\": {what} (status, playlist, playlists, history, carts, encoders, templates, rules, library, adverts, ad_breaks, ad_plays)") }),
         }
     }
 
@@ -3665,6 +3697,25 @@ mod tests {
         assert_eq!(p.cfg.ad_rules[0].ad_ids, [3], "a deleted advert leaves the rules");
         r.ad_ids.clear();
         assert!(names(&p, &r).is_empty(), "nothing ticked plays nothing");
+    }
+
+    #[test]
+    fn plugins_make_ad_breaks_that_play_their_adverts() {
+        let mut p = playout();
+        let dir = std::env::temp_dir().join("rm_test_plugin_break");
+        let _ = std::fs::create_dir_all(&dir);
+        let f = dir.join("acme.wav");
+        crate::engine::write_wav(&f, &vec![0.0; 4410 * 2], 2, 44100).unwrap();
+        let msg = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
+        p.plugin_request("x", "x", &msg(&format!(r#"{{"do":"advert","path":{:?},"advertiser":"Acme"}}"#, f.to_string_lossy())));
+        let id = p.cfg.ads.last().unwrap().id;
+        p.plugin_request("x", "x", &msg(&format!(r#"{{"do":"ad_break","name":"Plugin break","times":["23:59"],"adverts":[{id}]}}"#)));
+        let r = p.cfg.ad_rules.iter().find(|r| r.name == "Plugin break").unwrap().clone();
+        assert!(r.is_break() && r.enabled);
+        assert_eq!(p.rule_pool(&r), vec![f]);
+        assert_eq!(p.plugin_state("ad_breaks", &serde_json::Value::Null)[0]["adverts"], json!([id]));
+        p.plugin_request("x", "x", &msg(&format!(r#"{{"do":"remove_ad_break","id":{}}}"#, r.id)));
+        assert!(p.cfg.ad_rules.iter().all(|x| x.id != r.id));
     }
 
     #[test]

@@ -21,6 +21,8 @@ mod mic;
 mod midi;
 mod pdf;
 mod playout;
+mod plays;
+mod plugin_ads;
 mod plugins;
 mod recorder;
 mod remote;
