@@ -387,7 +387,7 @@ pub fn plays(cfg: &Config, all: &[Play], m: &Value) -> Result<Value, String> {
         (None, None) => None,
     };
     let mut list = vec![];
-    // (advert id or 0, text) → plays, seconds, first, last
+    // (advert id, "") or (0, text) → plays, seconds, first, last
     let mut totals: BTreeMap<(u64, String), (u32, f32, String, String)> = BTreeMap::new();
     let mut count = 0;
     for p in all.iter().filter(|p| p.at.date() >= from && p.at.date() <= to) {
@@ -401,7 +401,12 @@ pub fn plays(cfg: &Config, all: &[Play], m: &Value) -> Result<Value, String> {
         }
         count += 1;
         let at = p.at.format("%Y-%m-%d %H:%M:%S").to_string();
-        let t = totals.entry((ad.map_or(0, |a| a.id), p.text.clone())).or_insert((0, 0.0, at.clone(), at.clone()));
+        // one total per advert in the list; plays of other adverts are grouped by their text
+        let key = match ad {
+            Some(a) => (a.id, String::new()),
+            None => (0, p.text.clone()),
+        };
+        let t = totals.entry(key).or_insert((0, 0.0, at.clone(), at.clone()));
         t.0 += 1;
         t.1 += p.secs;
         t.3 = at.clone();
@@ -511,7 +516,7 @@ mod tests {
             "\"2026-12-01 08:00:00\",\"Acme spring\",\"advert\",\"{f}\",\"30.0\"\n\
              \"2026-12-01 08:01:00\",\"A song\",\"song\",\"/m/song.mp3\",\"200.0\"\n\
              \"2026-12-02 09:00:00\",\"Other ad\",\"advert\",\"/ads/other.mp3\",\"20.0\"\n\
-             \"2026-12-03 10:00:00\",\"Acme spring\",\"advert\",\"{f}\",\"30.0\"\n\
+             \"2026-12-03 10:00:00\",\"Acme - Spring (new tags)\",\"advert\",\"{f}\",\"30.0\"\n\
              \"2026-12-20 10:00:00\",\"Acme spring\",\"advert\",\"{f}\",\"30.0\"\n"
         );
         let all = crate::plays::parse(&csv);
@@ -519,6 +524,7 @@ mod tests {
         assert_eq!(r["count"], 3);
         let r = plays(&c, &all, &json!({ "from": "2026-12-01", "to": "2026-12-07", "advertiser": "acme" })).unwrap();
         assert_eq!(r["count"], 2);
+        assert_eq!(r["totals"].as_array().unwrap().len(), 1, "one total per advert, whatever its text");
         assert_eq!(r["totals"][0]["plays"], 2);
         assert_eq!(r["totals"][0]["secs"], 60.0);
         assert_eq!(r["totals"][0]["advert"], id);
