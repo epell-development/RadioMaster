@@ -230,7 +230,10 @@ pub struct WebSite {
 }
 
 /// Start page of the first web panel on a fresh install.
-pub const DEFAULT_WEB: &str = "https://radiomanager.dovafm.com";
+pub const DEFAULT_WEB: &str = "https://radiomaster.dovafm.com";
+
+/// The wrong start page that earlier versions shipped (replaced by `DEFAULT_WEB` on load).
+const OLD_DEFAULT_WEB_HOST: &str = "radiomanager.dovafm.com";
 
 fn default_web() -> Vec<WebSite> {
     let mut v: Vec<WebSite> = (1..=4).map(|i| WebSite { name: format!("Web {i}"), url: String::new() }).collect();
@@ -293,7 +296,7 @@ pub struct WorkzoneSet {
 impl Default for WorkzoneSet {
     fn default() -> Self {
         Self {
-            v: 3,
+            v: 4,
             panels: 3,
             show_left: true,
             left: PaneTabs::of(vec![Tab::Library, Tab::FileExplorer, Tab::Search, Tab::Log]),
@@ -362,7 +365,7 @@ impl WorkzoneSet {
             self.v = 2;
         }
         if self.v < 3 {
-            // the old start pages (listen.dovafm.com, clocktab) make way for Radio Manager
+            // the old start pages (listen.dovafm.com, clocktab) make way for the default start page
             let old = |u: &str| {
                 let u = u.trim().to_ascii_lowercase();
                 u.contains("listen.dovafm.com") || u.contains("clocktab.com")
@@ -371,11 +374,25 @@ impl WorkzoneSet {
             for w in self.web.iter_mut().filter(|w| old(&w.url)) {
                 w.url = if first { DEFAULT_WEB.into() } else { String::new() };
                 if first && (w.name.to_ascii_lowercase().contains("clock") || w.name.to_ascii_lowercase().contains("listen")) {
-                    w.name = "Radio Manager".into();
+                    w.name = "RadioMaster".into();
                 }
                 first = false;
             }
             self.v = 3;
+        }
+        if self.v < 4 {
+            // earlier versions shipped radiomanager.dovafm.com as the start page by mistake
+            for w in self.web.iter_mut() {
+                let u = w.url.trim().to_ascii_lowercase();
+                let host = u.split("://").nth(1).unwrap_or(&u).split(['/', '?', '#']).next().unwrap_or("");
+                if host == OLD_DEFAULT_WEB_HOST || host == format!("www.{OLD_DEFAULT_WEB_HOST}") {
+                    w.url = DEFAULT_WEB.into();
+                    if w.name.trim().eq_ignore_ascii_case("Radio Manager") {
+                        w.name = "RadioMaster".into();
+                    }
+                }
+            }
+            self.v = 4;
         }
         self.zones.clear();
         if self.web.is_empty() {
@@ -587,6 +604,27 @@ mod tests {
         // layouts saved before popping out existed load with nothing popped out
         let old: WorkzoneSet = serde_json::from_str(r#"{"v":3,"panels":2}"#).unwrap();
         assert!(old.popped.is_empty());
+    }
+
+    #[test]
+    fn wrong_default_web_page_is_corrected() {
+        let fresh = WorkzoneSet::default();
+        assert_eq!(fresh.web[0].url, "https://radiomaster.dovafm.com");
+        let old = r#"{"v":3,"web":[{"name":"Radio Manager","url":"https://radiomanager.dovafm.com"},
+                                    {"name":"Mine","url":"HTTPS://RadioManager.dovafm.com/login?x=1"},
+                                    {"name":"Other","url":"https://example.com/radiomanager.dovafm.com"}]}"#;
+        let mut s: WorkzoneSet = serde_json::from_str(old).unwrap();
+        s.migrate();
+        assert_eq!(s.v, 4);
+        assert_eq!(s.web[0].url, DEFAULT_WEB);
+        assert_eq!(s.web[0].name, "RadioMaster");
+        assert_eq!(s.web[1].url, DEFAULT_WEB);
+        assert_eq!(s.web[1].name, "Mine", "names the user chose are kept");
+        assert_eq!(s.web[2].url, "https://example.com/radiomanager.dovafm.com", "other sites are left alone");
+        // once migrated, a page the user sets later is never touched again
+        s.web[0].url = "https://radiomanager.dovafm.com".into();
+        s.migrate();
+        assert_eq!(s.web[0].url, "https://radiomanager.dovafm.com");
     }
 
     #[test]
