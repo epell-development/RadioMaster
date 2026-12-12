@@ -26,14 +26,19 @@ pub enum ActionKind {
     /// put a playlist item (time announcement, speech, stream, track list…) in as the next row
     /// (`Event::item`; `Event::play_now` = start it straight away)
     InsertItem,
+    /// put an hour marker in the on-air playlist where the clock reaches the event's time, so
+    /// the playlist gives way there (`arg` = advert / jingle rule played after it, 0 = none;
+    /// `Event::play_now` = hard: cut in on time instead of waiting for the song to end)
+    HourMarker,
 }
 
 impl ActionKind {
-    pub const ALL: [ActionKind; 14] = [
+    pub const ALL: [ActionKind; 15] = [
         ActionKind::InsertItem,
         ActionKind::GenerateReplace,
         ActionKind::GenerateAppend,
         ActionKind::RunRule,
+        ActionKind::HourMarker,
         ActionKind::SwitchPlaylist,
         ActionKind::RestartPlaylist,
         ActionKind::LoadPlaylistAndPlay,
@@ -61,7 +66,12 @@ impl ActionKind {
             ActionKind::Command => "Run a station command",
             ActionKind::RestartPlaylist => "Play the on-air playlist again from the top",
             ActionKind::InsertItem => "Insert a playlist item (time announcement, speech, stream…)",
+            ActionKind::HourMarker => "Hour marker: the playlist gives way at this time",
         }
+    }
+    /// only scheduler events can do it (not Event rows in a playlist)
+    pub fn scheduler_only(self) -> bool {
+        matches!(self, ActionKind::InsertItem | ActionKind::HourMarker)
     }
     /// the action takes a generator template name
     pub fn needs_template(self) -> bool {
@@ -148,6 +158,14 @@ impl Event {
         off <= span && off.is_multiple_of(self.repeat_mins)
     }
 
+    /// The times it goes off from the minute after `now` up to `mins` minutes ahead (days and
+    /// dates included).
+    pub fn upcoming(&self, now: &DateTime<Local>, mins: i64) -> Vec<DateTime<Local>> {
+        use chrono::Duration;
+        let Some(minute) = now.with_second(0).and_then(|t| t.with_nanosecond(0)) else { return vec![] };
+        (1..=mins).map(|k| minute + Duration::minutes(k)).filter(|t| self.on_day(t) && self.at_time(t.hour(), t.minute())).collect()
+    }
+
     /// "at 12:00", or "every 60 min from 06:00 to 22:00".
     pub fn when_text(&self) -> String {
         if self.repeat_mins == 0 {
@@ -183,6 +201,17 @@ mod tests {
         let night = Event { hour: 22, minute: 0, repeat_mins: 30, until: (2, 0), ..Default::default() };
         assert!(night.at_time(22, 0) && night.at_time(23, 30) && night.at_time(0, 0) && night.at_time(2, 0));
         assert!(!night.at_time(2, 30) && !night.at_time(12, 0));
+    }
+
+    #[test]
+    fn upcoming_times_in_the_next_minutes() {
+        use chrono::TimeZone;
+        let e = Event { hour: 0, minute: 10, repeat_mins: 30, until: (23, 59), ..Default::default() };
+        let now = Local.with_ymd_and_hms(2026, 12, 14, 9, 55, 30).unwrap();
+        let got: Vec<(u32, u32)> = e.upcoming(&now, 30).iter().map(|t| (t.hour(), t.minute())).collect();
+        assert_eq!(got, vec![(10, 10)]);
+        let off = Event { enabled: false, ..e };
+        assert!(off.upcoming(&now, 30).is_empty());
     }
 
     #[test]

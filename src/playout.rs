@@ -299,6 +299,9 @@ enum ScanMsg {
 
 /// The date-time a marker for hour:minute refers to, as seen from `reference`
 /// (the nearest such time, so 0:00 seen from 23:50 is midnight tomorrow).
+/// How far ahead scheduler hour markers are put in the playlist (minutes).
+pub const MARKER_LOOKAHEAD_MINS: i64 = 30;
+
 pub fn marker_target(hour: u32, minute: u32, reference: DateTime<Local>) -> DateTime<Local> {
     let naive = reference.date_naive().and_hms_opt(hour.min(23), minute.min(59), 0).unwrap_or_default();
     let mut t = Local.from_local_datetime(&naive).earliest().unwrap_or(reference);
@@ -308,6 +311,13 @@ pub fn marker_target(hour: u32, minute: u32, reference: DateTime<Local>) -> Date
         t -= CDur::days(1);
     }
     t
+}
+
+/// The first time after `t` (whole minute) that is one of `mins` minutes past an hour.
+pub fn next_mark(t: DateTime<Local>, mins: &[u32]) -> DateTime<Local> {
+    use chrono::Timelike;
+    let base = t.with_second(0).and_then(|x| x.with_nanosecond(0)).unwrap_or(t);
+    (1..=61).map(|k| base + CDur::minutes(k)).find(|x| mins.contains(&x.minute())).unwrap_or(base + CDur::days(1))
 }
 
 /// A line of an M3U: a RadioMaster special row, or a file that exists (and whether it is a voice track).
@@ -438,6 +448,10 @@ pub struct Playout {
     /// a soft hour marker fired: continue from this row after the current track
     pending_jump: Option<usize>,
     marker_fired: HashMap<(u32, u32), NaiveDate>,
+    /// hour markers from scheduler events already put in the playlist (hour, minute, day)
+    markers_placed: std::collections::HashSet<(u32, u32, NaiveDate)>,
+    /// the minute the scheduler's hour markers were last looked ahead for
+    marker_scan: String,
     /// last time each file / artist was played (unix seconds) for repeat protection and "Last played"
     pub plays: HashMap<PathBuf, i64>,
     artist_plays: HashMap<String, i64>,
@@ -601,6 +615,8 @@ impl Playout {
             sub_queue: VecDeque::new(),
             pending_jump: None,
             marker_fired: HashMap::new(),
+            markers_placed: std::collections::HashSet::new(),
+            marker_scan: String::new(),
             plays,
             artist_plays: HashMap::new(),
             plays_dirty: false,
@@ -739,6 +755,7 @@ impl Playout {
         }
 
         self.timed_rules(now);
+        self.place_markers(now);
 
         // DSP settings → engine
         if self.dsp_shared != self.cfg.dsp {
@@ -2499,6 +2516,122 @@ impl Playout {
 
     /// Run rule `id` now: pick its files and put them after `after` (or after the on-air row).
     /// Returns how many were queued.
+    /// Rows for an hour marker at `hour:minute`, followed by a row that plays rule `rule` (0 = no
+    /// rule) when playback reaches it. The rule row carries a rough length so the times after
+    /// it come out right.
+    pub fn marker_rows(&self, hour: u32, minute: u32, hard: bool, wait: bool, rule: u64) -> Vec<PlEntry> {
+        let mut v = vec![PlEntry::special(ItemKind::HourMarker { hour, minute, hard, wait }, "", 0.0)];
+        if let Some(r) = self.cfg.ad_rules.iter().find(|r| r.id == rule && rule != 0) {
+            let secs = self.rule_est_secs(r.id);
+            v.push(PlEntry::special(
+                ItemKind::Event { action: ActionKind::RunRule, path: String::new(), arg: r.id as f32 },
+                r.name.clone(),
+                secs,
+            ));
+        }
+        v
+    }
+
+    /// About how long a rule plays for (opener and closer included). Reads tags: not per frame.
+    fn rule_est_secs(&self, id: u64) -> f32 {
+        use crate::config::RotPick;
+        let own = |id: u64| -> f32 {
+            let Some(r) = self.cfg.ad_rules.iter().find(|r| r.id == id) else { return 0.0 };
+            let pool = self.rule_pool(r);
+            if pool.is_empty() {
+                return 0.0;
+            }
+            let total = self.files_secs(&pool);
+            match r.pick {
+                RotPick::All => total,
+                _ => total / pool.len() as f32 * (r.count.max(1) as usize).min(pool.len()) as f32,
+            }
+        };
+        let Some(r) = self.cfg.ad_rules.iter().find(|r| r.id == id) else { return 0.0 };
+        let other = |o: u64| if o != 0 && o != id { own(o) } else { 0.0 };
+        let all = own(id) + other(r.open_rule) + other(r.close_rule);
+        if r.max_mins > 0 {
+            all.min(r.max_mins as f32 * 60.0)
+        } else {
+            all
+        }
+    }
+
+    /// The upcoming row index of an hour marker for `hour:minute`, if the playlist has one.
+    fn upcoming_marker(&self, hour: u32, minute: u32) -> Option<usize> {
+        let from = self.current.unwrap_or(0);
+        (from..self.playlist.len()).find(|&i| {
+            !self.playlist[i].played
+                && matches!(self.playlist[i].kind, ItemKind::HourMarker { hour: h, minute: m, .. } if h == hour && m == minute)
+        })
+    }
+
+    /// Scheduler hour markers: about half an hour ahead, put each one in the on-air playlist
+    /// after the row that will be playing when its time comes (once a minute, while playing).
+    fn place_markers(&mut self, now: DateTime<Local>) {
+        use chrono::Timelike;
+        let key = now.format("%Y%m%d%H%M").to_string();
+        if self.marker_scan == key {
+            return;
+        }
+        self.marker_scan = key;
+        if self.state != PlayState::Playing || self.wait_until.is_some() {
+            return;
+        }
+        let mut want: Vec<(DateTime<Local>, u64, bool)> = vec![];
+        for e in self.cfg.events.iter().filter(|e| e.action == ActionKind::HourMarker) {
+            for t in e.upcoming(&now, MARKER_LOOKAHEAD_MINS) {
+                want.push((t, e.arg as u64, e.play_now));
+            }
+        }
+        if want.is_empty() {
+            return;
+        }
+        want.sort_by_key(|w| w.0);
+        let yesterday = now.date_naive().pred_opt().unwrap_or(now.date_naive());
+        self.markers_placed.retain(|k| k.2 >= yesterday);
+        for (t, rule, hard) in want {
+            let (h, m) = (t.hour(), t.minute());
+            let k = (h, m, t.date_naive());
+            if self.markers_placed.contains(&k) {
+                continue;
+            }
+            if let Some(j) = self.upcoming_marker(h, m) {
+                // the playlist already has a marker for that time (e.g. from a template): the rule follows it
+                let rows: Vec<PlEntry> = self.marker_rows(h, m, hard, false, rule).into_iter().skip(1).collect();
+                self.insert_rows(j + 1, rows);
+                self.markers_placed.insert(k);
+                continue;
+            }
+            let at = self.row_for_time(h, m, true);
+            if at >= self.playlist.len() {
+                continue; // the playlist doesn't reach that time yet: look again next minute
+            }
+            let rows = self.marker_rows(h, m, hard, false, rule);
+            self.insert_rows(at, rows);
+            self.markers_placed.insert(k);
+            self.say(format!("Hour marker {h}:{m:02} put in the playlist"));
+        }
+    }
+
+    /// A scheduler hour marker went off: if it isn't in the playlist already (it was added
+    /// too late, or the playlist was replaced), it goes in after the track on air now.
+    fn marker_now(&mut self, now: DateTime<Local>, rule: u64, hard: bool) {
+        use chrono::Timelike;
+        let (h, m) = (now.hour(), now.minute());
+        if self.marker_fired.get(&(h, m)) == Some(&now.date_naive()) || self.upcoming_marker(h, m).is_some() {
+            return;
+        }
+        let at = self.current.map(|c| c + 1).unwrap_or(0);
+        let rows = self.marker_rows(h, m, hard, false, rule);
+        self.insert_rows(at, rows);
+        self.marker_fired.insert((h, m), now.date_naive());
+        self.markers_placed.insert((h, m, now.date_naive()));
+        if hard && self.state == PlayState::Playing {
+            self.next();
+        }
+    }
+
     pub fn fire_rule(&mut self, id: u64, after: Option<usize>) -> usize {
         if self.forward(|tab| sync::Cmd::FireRule { tab, id, after }) {
             return 0;
@@ -3318,23 +3451,21 @@ impl Playout {
             return None;
         }
         let mut rows = vec![];
+        let mins = tpl.marker_mins();
         for track in made {
             let span = self.span_of(&track);
             let row = PlEntry::file(track);
-            if tpl.hour_markers {
-                use chrono::Timelike;
-                let after = t + CDur::milliseconds((span * 1000.0) as i64);
-                if after.hour() != t.hour() || after.date_naive() != t.date_naive() {
-                    // this row would run over the top of the hour: the next hour starts with a marker
-                    rows.push(row);
-                    let h = after.hour();
-                    rows.push(PlEntry::special(ItemKind::HourMarker { hour: h, minute: 0, hard: false, wait: true }, "", 0.0));
-                    t = marker_target(h, 0, after);
-                    continue;
-                }
-            }
-            t += CDur::milliseconds((span * 1000.0) as i64);
+            let after = t + CDur::milliseconds((span * 1000.0) as i64);
+            let mark = next_mark(t, &mins);
             rows.push(row);
+            t = after;
+            // this row runs over a marker time: the playlist gives way there once it ends
+            if tpl.hour_markers && mark <= after {
+                use chrono::Timelike;
+                let extra = self.marker_rows(mark.hour(), mark.minute(), false, true, tpl.marker_rule);
+                t += CDur::milliseconds((extra.iter().map(|r| r.est_secs()).sum::<f32>() * 1000.0) as i64);
+                rows.extend(extra);
+            }
         }
         Some(rows)
     }
@@ -3486,8 +3617,8 @@ impl Playout {
                 self.playlist.iter_mut().for_each(|e| e.played = false);
                 self.pending_jump = Some(0);
             }
-            // playlist event rows don't carry an item (the scheduler's events do)
-            ActionKind::InsertItem => {}
+            // only scheduler events do these (playlist event rows don't carry an item)
+            ActionKind::InsertItem | ActionKind::HourMarker => {}
         }
         // another playlist goes on air next tick: don't start this list's next row in between
         self.pending_tab.is_some() || self.state == PlayState::Stopped
@@ -3533,6 +3664,7 @@ impl Playout {
                 self.playlist.iter_mut().for_each(|r| r.played = false);
                 self.play_index(0, xf);
             }
+            ActionKind::HourMarker => self.marker_now(Local::now(), e.arg as u64, e.play_now),
             ActionKind::InsertItem => {
                 let Some(mut row) = e.item.clone() else {
                     self.say(format!("Scheduler: '{}' has nothing to insert", e.name));
@@ -4083,6 +4215,93 @@ mod tests {
         // an event without an item does nothing
         p.run_event(&Event { action: ActionKind::InsertItem, ..Default::default() });
         assert_eq!(p.playlist.len(), 3);
+    }
+
+    /// a rule whose two files (2 s each) exist, so it has something to play
+    fn rule_with_files(p: &mut Playout, id: u64, dir: &str) {
+        let dir = std::env::temp_dir().join(dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let mut files = vec![];
+        for n in ["a", "b"] {
+            let f = dir.join(format!("{n}.wav"));
+            crate::engine::write_wav(&f, &vec![0.1; crate::engine::SR as usize * 4], 2, crate::engine::SR).unwrap();
+            files.push(f.to_string_lossy().to_string());
+        }
+        p.cfg.ad_rules.push(crate::config::AdRule { id, name: "Break".into(), files, ..Default::default() });
+    }
+
+    #[test]
+    fn template_markers_at_set_minutes_play_a_rule() {
+        use crate::config::{Category, PatternItem, Template};
+        let mut p = playout();
+        rule_with_files(&mut p, 7, "rm_test_tpl_markers");
+        p.library = (0..30)
+            .map(|i| Track {
+                path: PathBuf::from(format!("/m/t{i}.mp3")),
+                artist: format!("A{i}"),
+                title: format!("T{i}"),
+                duration: 200.0,
+                ..Default::default()
+            })
+            .collect();
+        p.cfg.categories = vec![Category { name: "Music".into(), ..Default::default() }];
+        let tpl = Template {
+            name: "Breaks".into(),
+            minutes: 180,
+            pattern: vec![PatternItem { category: "Music".into(), count: 1 }],
+            hour_markers: true,
+            marker_minutes: vec![40, 10],
+            marker_rule: 7,
+            ..Default::default()
+        };
+        p.cfg.templates = vec![tpl.clone(), Template { name: "Off".into(), hour_markers: false, ..tpl }];
+        let rows = p.generated_rows("Breaks", false).unwrap();
+        let marks: Vec<usize> =
+            rows.iter().enumerate().filter(|(_, r)| matches!(r.kind, ItemKind::HourMarker { .. })).map(|(i, _)| i).collect();
+        assert!((5..=7).contains(&marks.len()), "two a hour over three hours ({})", marks.len());
+        for &i in &marks {
+            let ItemKind::HourMarker { minute, hard, .. } = rows[i].kind else { unreachable!() };
+            assert!((minute == 10 || minute == 40) && !hard);
+            assert!(
+                matches!(rows[i + 1].kind, ItemKind::Event { action: ActionKind::RunRule, arg, .. } if arg as u64 == 7),
+                "the rule follows each marker"
+            );
+            assert!(rows[i + 1].est_secs() > 1.0, "the rule row knows roughly how long it takes");
+        }
+        // switched off: no markers, as before
+        let rows = p.generated_rows("Off", false).unwrap();
+        assert!(rows.iter().all(|r| r.is_file()));
+    }
+
+    #[test]
+    fn scheduler_markers_go_in_ahead_and_once() {
+        use crate::scheduler::Event;
+        let mut p = playout();
+        rule_with_files(&mut p, 3, "rm_test_sched_markers");
+        p.playlist = (0..12).map(|i| file(&format!("S{i}"), 180.0)).collect();
+        p.current = Some(0);
+        p.state = PlayState::Playing;
+        let now = Local::now();
+        let at = now + CDur::minutes(10);
+        p.cfg.events = vec![Event { hour: at.hour(), minute: at.minute(), action: ActionKind::HourMarker, arg: 3.0, ..Default::default() }];
+        p.place_markers(now);
+        let k = p.upcoming_marker(at.hour(), at.minute()).expect("marker placed ahead");
+        assert!((3..=6).contains(&k), "after the song playing at that time (row {k})");
+        assert!(matches!(p.playlist[k + 1].kind, ItemKind::Event { action: ActionKind::RunRule, .. }));
+        let n = p.playlist.len();
+        p.marker_scan.clear();
+        p.place_markers(now);
+        assert_eq!(p.playlist.len(), n, "only once");
+        // the time comes and the marker is already there: nothing more goes in
+        p.marker_now(at, 3, false);
+        assert_eq!(p.playlist.len(), n);
+
+        // not placed (e.g. the playlist was replaced): it goes in after the track on air
+        p.playlist = (0..3).map(|i| file(&format!("R{i}"), 180.0)).collect();
+        p.current = Some(0);
+        p.marker_now(at + CDur::minutes(1), 0, false);
+        assert!(matches!(p.playlist[1].kind, ItemKind::HourMarker { .. }));
+        assert_eq!(p.playlist.len(), 4, "no rule picked: just the marker");
     }
 
     #[test]
