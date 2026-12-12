@@ -57,7 +57,7 @@ afresh for every click.
 |---|---|---|
 | `app_start` | RadioMaster started | `version` |
 | `app_exit` | RadioMaster is closing | |
-| `track_started` | a song, voice track or jingle from the playlist started | `title`, `artist`, `album`, `genre`, `year`, `path`, `duration`, `text` |
+| `track_started` | a song, advert, voice track or jingle from the playlist started | `title`, `artist`, `album`, `genre`, `year`, `path`, `duration`, `text`, `kind` (song, advert, jingle, voice…), `advert` (`id`, `name`, `advertiser` when the file is in the Adverts list, otherwise null) |
 | `item_started` | another playlist row started (stream relay, line input, speech, teaser…) | `title`, `text` |
 | `playback_stopped` | playback stopped | |
 | `paused` | playback was paused | |
@@ -141,6 +141,9 @@ RM: ENCODER START 1
 | `{"do": "panel", "title": "…", "items": […], "open": true}` | Replace its window's controls (and open or close it) |
 | `{"do": "set", "id": "now", "text": "…"}` | Change some fields of one control in the window |
 | `{"do": "open"}` / `{"do": "close"}` | Open or close its window |
+| `{"do": "advert", …}` | Add an advert to the Adverts list, or change one (see [Adverts and ad breaks](#adverts-and-ad-breaks)) |
+| `{"do": "ad_break", …}` | Make an ad break, or change one, and choose its adverts |
+| `{"do": "remove_advert", "id": 3}` / `{"do": "remove_ad_break", "id": 2}` | Delete an advert or an ad break |
 
 What `get` can ask for:
 
@@ -154,6 +157,72 @@ What `get` can ask for:
 | `carts` | the cart wall pads: `pad`, `label`, `path` |
 | `encoders` | `encoder`, `name`, `state` |
 | `templates`, `rules` | generator template names, advert / jingle rule names |
+| `adverts` | the Adverts list: `id`, `name`, `advertiser`, `enabled`, `path`, `start_date`, `end_date`, `days`, `active_today`, `breaks` (ids of the ad breaks it is in) |
+| `ad_breaks` | every advert rule: `id`, `name`, `enabled`, `when` (times / hourly / songs / minutes), `times`, `minutes`, `every_songs`, `every_mins`, `nearest`, `max_mins`, `chosen`, `adverts`, `from_date`, `to_date`, `days`, `from_hour`, `to_hour` |
+| `ad_plays` | advert proof of play from the play history (see below) |
+
+## Adverts and ad breaks
+
+A plugin can fill the Adverts list and the ad breaks, for example from a sales or traffic system,
+and read back when each advert played. Everything it changes shows up in **Ads & jingles** at once
+and is saved.
+
+**Add or change an advert.** Without an `id` a new advert is added (it needs a `path`); with an
+`id` only the fields you send change.
+
+```
+RM: {"do": "advert", "path": "C:\\Ads\\acme-spring.mp3", "name": "Spring sale", "advertiser": "Acme", "start_date": "2027-03-01", "end_date": "2027-03-31", "days": ["mon", "tue", "wed", "thu", "fri"], "breaks": [2], "request": 1}
+```
+
+| Field | Meaning |
+|---|---|
+| `id` | the advert to change (leave out to add one) |
+| `path` | its audio file (must exist on the computer running the station) |
+| `name`, `advertiser` | shown in the list and on reports (the name defaults to the file name) |
+| `enabled` | true / false |
+| `start_date`, `end_date` | `YYYY-MM-DD`, or `""` for no limit |
+| `days` | day names (`["mon", "sat"]`) or seven true/false values, Monday first |
+| `breaks` | ids of ad breaks to add it to |
+
+**Make or change an ad break.** A new break needs one of `times`, `minutes`, `every_songs` or
+`every_mins`; with an `id` only the fields you send change.
+
+```
+RM: {"do": "ad_break", "name": "Breakfast breaks", "minutes": [10, 40], "from_hour": 6, "to_hour": 10, "max_mins": 4, "nearest": true, "adverts": [1, 3], "request": 2}
+RM: {"do": "ad_break", "id": 2, "add_adverts": [5], "remove_adverts": [1]}
+```
+
+| Field | Meaning |
+|---|---|
+| `id` | the break (advert rule) to change (leave out to make one) |
+| `name`, `enabled` | its name, on or off |
+| `times` | set times of day, `["08:00", "12:30"]` |
+| `minutes` | minutes past every hour, `[10, 40]` |
+| `every_songs`, `every_mins` | after every N songs, or every N minutes |
+| `from_hour`, `to_hour` | in force between these hours (0–24; the same = all day) |
+| `from_date`, `to_date`, `days` | in force between dates and on these days |
+| `max_mins` | keep the break to about this many minutes (0 = no limit) |
+| `nearest` | start at the song change nearest the set time |
+| `adverts` | the adverts it plays (ids), replacing the ones it had |
+| `add_adverts`, `remove_adverts` | add or take out adverts |
+
+Choosing adverts for an advert rule that played the whole Adverts list makes it play only the
+chosen ones. With a `request`, the answer comes back as a `reply` event whose `data` is the advert
+or break as saved (with its `id`), or `{"error": "…"}` if something was wrong (the error is also
+shown in the status bar).
+
+**Proof of play.** `{"do": "get", "what": "ad_plays", "request": 3}` reads the play history:
+
+| Field | Meaning |
+|---|---|
+| `from`, `to` | `YYYY-MM-DD` (default: the last 7 days, today included) |
+| `advert` | only this advert (id) |
+| `advertiser` | only this advertiser's adverts |
+
+The reply's `data` has `from`, `to`, `count` (plays found), `totals` (one per advert: `advert`, `name`,
+`advertiser`, `plays`, `secs`, `first`, `last`) and `plays` (each play: `time`, `text`, `path`, `secs`,
+`advert`, `advertiser`; at most 5000, `truncated` is true when there were more). To follow plays as
+they happen, watch `track_started` events whose `kind` is `advert`.
 
 ## Menu items, toolbar buttons and playlist items
 
