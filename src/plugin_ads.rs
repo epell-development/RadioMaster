@@ -337,11 +337,11 @@ pub fn set_break(cfg: &mut Config, m: &Value) -> Result<Value, String> {
             make_break(r);
             r.pick = RotPick::All;
         }
-        if let Some(v) = set {
+        if set.is_some() {
             r.ad_ids.clear();
-            r.ad_ids.extend(v);
         }
-        for id in add.into_iter().flatten() {
+        // keep the order given (adverts play in turn) without repeating one
+        for id in set.into_iter().flatten().chain(add.into_iter().flatten()) {
             if !r.ad_ids.contains(&id) {
                 r.ad_ids.push(id);
             }
@@ -349,7 +349,6 @@ pub fn set_break(cfg: &mut Config, m: &Value) -> Result<Value, String> {
         if let Some(v) = del {
             r.ad_ids.retain(|x| !v.contains(x));
         }
-        r.ad_ids.dedup();
     }
     Ok(break_json(r))
 }
@@ -468,7 +467,7 @@ mod tests {
         assert!(set_break(&mut c, &json!({ "name": "Morning" })).is_err(), "a new break needs a time");
         assert!(set_break(&mut c, &json!({ "times": ["10:00"], "adverts": [99] })).is_err());
         assert!(set_break(&mut c, &json!({ "times": ["10:00"], "minutes": [10] })).is_err());
-        let b = set_break(&mut c, &json!({ "name": "Morning", "times": ["10:30", "08:00"], "adverts": [id] })).unwrap();
+        let b = set_break(&mut c, &json!({ "name": "Morning", "times": ["10:30", "08:00"], "adverts": [id, id] })).unwrap();
         let bid = b["id"].as_u64().unwrap();
         assert_eq!(b["times"], json!(["08:00", "10:30"]));
         assert_eq!(b["adverts"], json!([id]));
