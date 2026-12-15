@@ -20,6 +20,8 @@ mod live;
 mod media;
 mod mic;
 mod playout;
+mod plays;
+mod plugin_ads;
 mod plugins;
 mod recorder;
 mod remote;
