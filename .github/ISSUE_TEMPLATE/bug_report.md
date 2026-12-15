@@ -14,7 +14,8 @@ labels: bug
 
 **System**
 - RadioMaster version:
-- Windows version:
-- Streaming to (Icecast / Shoutcast / AzuraCast version):
+- Operating System:
+- Operating System Version:
+- Streaming to (Icecast / Shoutcast / AzuraCast / Local):
 
 **crash.log** (from `%APPDATA%\RadioMaster`, if the program crashed)
