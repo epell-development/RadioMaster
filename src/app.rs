@@ -680,6 +680,17 @@ fn name_combo(ui: &mut egui::Ui, id: impl std::hash::Hash, cur: &mut String, opt
     });
 }
 
+/// Pick an advert / jingle rule, or none (`none` = what "none" means here).
+pub(super) fn rule_or_none(ui: &mut egui::Ui, id: impl std::hash::Hash, cur: &mut u64, rules: &[(u64, String)], none: &str) {
+    let shown = rules.iter().find(|r| r.0 == *cur && *cur != 0).map(|r| r.1.clone()).unwrap_or_else(|| none.to_string());
+    egui::ComboBox::from_id_salt(id).selected_text(shown).width(200.0).show_ui(ui, |ui| {
+        ui.selectable_value(cur, 0, none);
+        for (rid, name) in rules {
+            ui.selectable_value(cur, *rid, name);
+        }
+    });
+}
+
 /// What an event action can point at: generator templates, advert / jingle rules, playlist tabs and encoders.
 pub(super) struct ActionOpts {
     pub templates: Vec<String>,
@@ -716,7 +727,7 @@ pub(super) fn action_edit(
     let before = *action;
     egui::ComboBox::from_id_salt(("act", id)).selected_text(tr(action.label())).width(290.0).height(400.0).show_ui(ui, |ui| {
         for a in ActionKind::ALL {
-            if a != ActionKind::InsertItem || o.items {
+            if !a.scheduler_only() || o.items {
                 ui.selectable_value(action, a, tr(a.label()));
             }
         }
@@ -739,6 +750,11 @@ pub(super) fn action_edit(
                 }
             }
         });
+    } else if *action == ActionKind::HourMarker {
+        ui.label(tr("then play"));
+        let mut rid = *arg as u64;
+        rule_or_none(ui, ("ev_marker_rule", id), &mut rid, &o.rules, tr("nothing (the next rows carry on)"));
+        *arg = rid as f32;
     } else if *action == ActionKind::SwitchPlaylist {
         name_combo(ui, ("ev_tab", id), path, &o.tabs);
     } else if *action == ActionKind::Command {
@@ -3485,6 +3501,19 @@ impl App {
                             ui.radio_value(&mut e.play_now, false, tr("after the track on air"));
                             ui.radio_value(&mut e.play_now, true, tr("now (the track on air moves on)"));
                         });
+                    }
+                    if e.action == ActionKind::HourMarker {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.radio_value(&mut e.play_now, false, tr("when the song playing then ends"));
+                            ui.radio_value(&mut e.play_now, true, tr("on time (cuts the song short)"));
+                        });
+                        ui.label(
+                            RichText::new(tr(
+                                "The marker goes into the playlist about 30 minutes ahead, after the song that will be playing at that time. The rows before it play as normal.",
+                            ))
+                            .small()
+                            .color(GRAY),
+                        );
                     }
                 });
             }

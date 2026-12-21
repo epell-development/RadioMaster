@@ -697,8 +697,24 @@ pub struct Template {
     pub artist_gap: u32,
     /// the same song doesn't come back within this many minutes (0 = whenever its pool runs out)
     pub song_gap_mins: u32,
-    /// put an hour marker at the top of every hour
+    /// put hour markers in the playlist (at the top of every hour, or at `marker_minutes`)
     pub hour_markers: bool,
+    /// minutes past every hour the markers are for, e.g. 10 and 40 (empty = :00 only)
+    pub marker_minutes: Vec<u32>,
+    /// advert / jingle rule played after each marker (0 = none: the rows after it just carry on)
+    pub marker_rule: u64,
+}
+impl Template {
+    /// The minutes past the hour hour markers go at, sorted (:00 when none are picked).
+    pub fn marker_mins(&self) -> Vec<u32> {
+        let mut v: Vec<u32> = self.marker_minutes.iter().copied().filter(|&m| m < 60).collect();
+        v.sort();
+        v.dedup();
+        if v.is_empty() {
+            v.push(0);
+        }
+        v
+    }
 }
 impl Default for Template {
     fn default() -> Self {
@@ -712,6 +728,8 @@ impl Default for Template {
             artist_gap: 5,
             song_gap_mins: 0,
             hour_markers: false,
+            marker_minutes: vec![],
+            marker_rule: 0,
         }
     }
 }

@@ -8,6 +8,8 @@ pub(super) struct GenUi {
     pub preview: Option<GenPreview>,
     /// bring the preview into view on the next frame
     pub show_preview: bool,
+    /// the minute "➕ Add time" adds to a template's hour markers
+    pub new_min: u32,
 }
 
 /// A running order made by "Preview" that can go into the playlist as it is.
@@ -57,6 +59,7 @@ impl App {
         let cat_names: Vec<String> = core.cfg.categories.iter().map(|c| c.name.clone()).collect();
         let tpl_names: Vec<String> = core.cfg.templates.iter().map(|t| t.name.clone()).collect();
         let rules: Vec<(u64, String, bool)> = core.cfg.ad_rules.iter().map(|r| (r.id, r.name.clone(), r.adverts)).collect();
+        let rules_short: Vec<(u64, String)> = rules.iter().map(|r| (r.0, r.1.clone())).collect();
         let mut gen: Option<(String, bool)> = None;
         let mut preview: Option<(String, bool)> = None;
         egui::ScrollArea::vertical().show(ui, |ui| {
@@ -194,8 +197,41 @@ impl App {
                     ui.label(RichText::new(tr("the same song doesn't come back sooner")).small().color(GRAY));
                 });
                 ui.end_row();
-                ui.label("");
-                ui.checkbox(&mut t.hour_markers, tr("Hour marker at the top of every hour"));
+                ui.label(tr("Hour markers"));
+                ui.vertical(|ui| {
+                    ui.checkbox(&mut t.hour_markers, tr("Put hour markers in the playlist"))
+                        .on_hover_text(tr("At these times the playlist gives way, after the song playing then ends: for ad breaks, host spiels or segments"));
+                    if t.hour_markers {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(tr("every hour at"));
+                            let shown = t.marker_mins();
+                            let mut mdel = None;
+                            for m in &shown {
+                                // the last time can't go: untick the box instead
+                                if shown.len() == 1 {
+                                    ui.label(format!(":{m:02}"));
+                                } else if ui.button(format!(":{m:02}  ✖")).on_hover_text(tr("Remove this time")).clicked() {
+                                    mdel = Some(*m);
+                                }
+                            }
+                            if let Some(m) = mdel {
+                                t.marker_minutes = shown.iter().copied().filter(|&x| x != m).collect();
+                            }
+                            let m = &mut self.gen.new_min;
+                            ui.add(egui::DragValue::new(m).range(0..=59).custom_formatter(|v, _| format!(":{:02}", v as u32)));
+                            if ui.button(tr("➕ Add time")).clicked() {
+                                // the :00 shown when none are picked stays as a real choice
+                                t.marker_minutes = t.marker_mins();
+                                t.marker_minutes.push(*m);
+                                t.marker_minutes = t.marker_mins();
+                            }
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(tr("then play"));
+                            rule_or_none(ui, ("tpl_marker_rule", self.tpl_sel), &mut t.marker_rule, &rules_short, tr("nothing (the next rows carry on)"));
+                        });
+                    }
+                });
                 ui.end_row();
             });
             ui.add_space(8.0);
