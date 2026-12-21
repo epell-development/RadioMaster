@@ -116,7 +116,7 @@ File Explorer, Notepad, Statistics, Song Requests, Playback Queue, Log, Library,
 Right-click a tab to move it to another panel or into a new Additional window.
 
 Web panels: type an address and give the tab a name. **➕ → New web panel** adds as many as you like. On a fresh
-install the first one opens https://radiomanager.dovafm.com.
+install the first one opens https://radiomaster.dovafm.com.
 
 ![An Additional window next to the main window](docs/screenshots/additional-window.png)
 
