@@ -189,23 +189,34 @@ impl App {
         let left = if self.workzones.show_left { self.left_w } else { 0.0 };
         let max_w = (sw - left - 380.0).clamp(260.0, (sw * 0.55).max(260.0));
         let three = self.workzones.panels >= 3;
-        let r = egui::SidePanel::right("workspace")
-            .resizable(true)
-            .default_width((sw * 0.30).clamp(300.0, 520.0).min(max_w))
-            .width_range(260.0..=max_w)
-            .show(ctx, |ui| {
+        let range = 260.0..=max_w;
+        let want = self.workzones.right_w.unwrap_or((sw * 0.30).clamp(300.0, 520.0));
+        let id = egui::Id::new("workspace");
+        let dragging = keep_panel_size(ctx, id, want, range.clone(), true);
+        let r = egui::SidePanel::right(id).resizable(true).default_width(want.clamp(*range.start(), *range.end())).width_range(range).show(
+            ctx,
+            |ui| {
                 if three {
                     let h = ui.available_height();
-                    let split = self.workzones.split;
-                    egui::TopBottomPanel::bottom("workspace_bottom")
+                    let range = 110.0..=(h - 130.0).max(120.0);
+                    let bid = egui::Id::new("workspace_bottom");
+                    let dragging = keep_panel_size(ui.ctx(), bid, h * self.workzones.split, range.clone(), false);
+                    let b = egui::TopBottomPanel::bottom(bid)
                         .resizable(true)
-                        .default_height((h * split).clamp(120.0, (h - 140.0).max(120.0)))
-                        .height_range(110.0..=(h - 130.0).max(120.0))
+                        .default_height((h * self.workzones.split).clamp(*range.start(), *range.end()))
+                        .height_range(range)
                         .show_inside(ui, |ui| self.pane_ui(ui, Pane::Bottom, core));
+                    if dragging && h > 0.0 {
+                        self.workzones.split = (b.response.rect.height() / h).clamp(0.05, 0.95);
+                    }
                 }
                 egui::CentralPanel::default().show_inside(ui, |ui| self.pane_ui(ui, Pane::Top, core));
-            });
+            },
+        );
         self.right_w = r.response.rect.width();
+        if dragging {
+            self.workzones.right_w = Some(self.right_w.round());
+        }
     }
 
     pub(super) fn left_workspace(&mut self, ctx: &egui::Context, core: &mut Playout) {
@@ -215,12 +226,19 @@ impl App {
         let sw = ctx.screen_rect().width();
         let right = if self.workzones.panels >= 2 { self.right_w } else { 0.0 };
         let max_w = (sw - right - 380.0).clamp(190.0, (sw * 0.45).max(190.0));
-        let r = egui::SidePanel::left("studio_left")
+        let range = 190.0..=max_w;
+        let want = self.workzones.left_w.unwrap_or((sw * 0.22).clamp(240.0, 380.0));
+        let id = egui::Id::new("studio_left");
+        let dragging = keep_panel_size(ctx, id, want, range.clone(), true);
+        let r = egui::SidePanel::left(id)
             .resizable(true)
-            .default_width((sw * 0.22).clamp(240.0, 380.0).min(max_w))
-            .width_range(190.0..=max_w)
+            .default_width(want.clamp(*range.start(), *range.end()))
+            .width_range(range)
             .show(ctx, |ui| self.pane_ui(ui, Pane::Left, core));
         self.left_w = r.response.rect.width();
+        if dragging {
+            self.workzones.left_w = Some(self.left_w.round());
+        }
     }
 
     /// Hide a window's web views while any egui popup, menu or window overlaps them.
@@ -1221,4 +1239,28 @@ fn size_text(bytes: u64) -> String {
         b if b >= 1 << 10 => format!("{} KB", b >> 10),
         b => format!("{b} bytes"),
     }
+}
+
+/// Show a resizable panel at the size the user chose (`want`), squeezed into `range` when the window is too
+/// small for it. egui keeps only the size it last drew, so a squeeze (a smaller window at startup, the
+/// other panel growing) would otherwise become the new size and the user's choice would be lost.
+/// Returns true while the user is dragging the panel's edge; the caller then stores the new size.
+fn keep_panel_size(ctx: &egui::Context, id: egui::Id, want: f32, range: std::ops::RangeInclusive<f32>, width: bool) -> bool {
+    if ctx.read_response(id.with("__resize")).is_some_and(|r| r.dragged()) {
+        return true;
+    }
+    let size = want.clamp(*range.start(), range.end().max(*range.start()));
+    let state = egui::containers::panel::PanelState::load(ctx, id);
+    let current = state.map(|s| if width { s.rect.width() } else { s.rect.height() });
+    if current.is_some_and(|c| (c - size).abs() < 0.5) {
+        return false;
+    }
+    let mut rect = state.map_or(egui::Rect::ZERO, |s| s.rect);
+    if width {
+        rect.set_width(size);
+    } else {
+        rect.set_height(size);
+    }
+    ctx.data_mut(|d| d.insert_persisted(id, egui::containers::panel::PanelState { rect }));
+    false
 }

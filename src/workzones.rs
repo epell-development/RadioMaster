@@ -268,6 +268,10 @@ pub struct WorkzoneSet {
     pub top: PaneTabs,
     pub bottom: PaneTabs,
     pub split: f32,
+    /// widths the user dragged the left and right panels to (None = default); kept even while a smaller
+    /// window squeezes a panel, so it goes back to this width once there is room again
+    pub left_w: Option<f32>,
+    pub right_w: Option<f32>,
     pub aux: Vec<AuxWindow>,
     pub next_aux: u64,
     /// tool windows that open as their own OS windows
@@ -303,6 +307,8 @@ impl Default for WorkzoneSet {
             top: PaneTabs::of(vec![Tab::WebPlayout, Tab::Segment, Tab::Carts, Tab::Queue]),
             bottom: PaneTabs::of(vec![Tab::Statistics, Tab::Clock, Tab::Search]),
             split: 0.5,
+            left_w: None,
+            right_w: None,
             aux: vec![],
             next_aux: 1,
             popped: vec![],
@@ -412,7 +418,10 @@ impl WorkzoneSet {
         }
         self.panels = self.panels.clamp(1, 3);
         self.scale = if self.scale.is_finite() { self.scale.clamp(0.8, 1.7) } else { 1.0 };
-        self.split = if self.split.is_finite() { self.split.clamp(0.2, 0.8) } else { 0.5 };
+        self.split = if self.split.is_finite() { self.split.clamp(0.05, 0.95) } else { 0.5 };
+        for w in [&mut self.left_w, &mut self.right_w] {
+            *w = w.filter(|v| v.is_finite()).map(|v| v.clamp(150.0, 4000.0));
+        }
         for p in [&mut self.left, &mut self.top, &mut self.bottom] {
             p.repair();
         }
@@ -563,6 +572,19 @@ mod tests {
         assert_eq!(s.web[1].url, "https://radio.example.com/login");
         let json = serde_json::to_string(&s).unwrap();
         assert!(!json.contains("Production"), "named zones are gone");
+    }
+
+    #[test]
+    fn panel_sizes_survive_a_save() {
+        // layouts saved before panel sizes were kept load with the default sizes
+        let mut old: WorkzoneSet = serde_json::from_str(r#"{"v":4,"panels":3,"split":0.5}"#).unwrap();
+        old.migrate();
+        assert_eq!((old.left_w, old.right_w), (None, None));
+        let mut s = WorkzoneSet { left_w: Some(410.0), right_w: Some(f32::NAN), split: 0.1, ..Default::default() };
+        s.migrate();
+        let back: WorkzoneSet = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!((back.left_w, back.right_w), (Some(410.0), None));
+        assert_eq!(back.split, 0.1, "a small lower panel is kept, not pushed back to 20%");
     }
 
     #[test]
