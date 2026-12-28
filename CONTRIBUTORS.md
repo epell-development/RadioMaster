@@ -6,11 +6,12 @@ Add yourself in a pull request when you contribute code, a translation, artwork 
 Format: `- Name or handle — what you did`
 
 ## Team
-- epell — project lead, DovaFM Digital Entertainment Group
+- epell (epell1@dovafm.com) — project lead, DovaFM Digital Entertainment Group
 
 ## Code
 
 ## Translations
 - Servextex — Spanish translation
+- ellymarx73 — Brazilian Portuguese translation
 
 ## Testing and ideas
