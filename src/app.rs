@@ -844,7 +844,13 @@ fn vu(ui: &mut egui::Ui, level: f32, w: f32) {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, core: Arc<Mutex<Playout>>) -> Self {
-        let workzones = WorkzoneSet::load();
+        let mut workzones = WorkzoneSet::load();
+        // panel widths used to live only in egui's memory: carry them over the first time
+        for (id, w) in [("workspace", &mut workzones.right_w), ("studio_left", &mut workzones.left_w)] {
+            if w.is_none() {
+                *w = egui::containers::panel::PanelState::load(&cc.egui_ctx, egui::Id::new(id)).map(|s| s.rect.width().round());
+            }
+        }
         let controls = crate::controls::Controls::load();
         crate::theme::apply(&cc.egui_ctx, workzones.dark, workzones.scale);
         crate::theme::install_fallback_fonts(&cc.egui_ctx);
@@ -2532,6 +2538,9 @@ impl App {
                                     self.workzones.bottom = d.bottom;
                                     self.workzones.panels = d.panels;
                                     self.workzones.show_left = d.show_left;
+                                    self.workzones.split = d.split;
+                                    self.workzones.left_w = d.left_w;
+                                    self.workzones.right_w = d.right_w;
                                 }
                             },
                             SettingsPage::Accounts=>{
