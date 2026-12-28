@@ -282,7 +282,7 @@ Advert breaks that start on time, named and coloured cart pads, quick seeking in
 - Microphone: choose what the music does while the mic is on — lower it, mute it, or pause it and carry
   on afterwards (right-click the Mic button, or Settings → Audio); the music fades down and up smoothly
 - Web panels: add as many as you like (➕ → New web panel); the first one opens
-  https://radiomanager.dovafm.com
+  https://radiomaster.dovafm.com
 - Permissions: administrators pick exactly which tools each user can open (track editor, generator,
   adverts, Audio FX, AzuraCast, reports, history, notepad, plugins, scheduler, voice tracks, library,
   file explorer, song requests, web panels), plus a separate Jingles permission
