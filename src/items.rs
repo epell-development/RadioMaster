@@ -221,22 +221,19 @@ impl PlEntry {
                     speech_secs(text, *rate, opts, false)
                 }
             }
-            ItemKind::Command(_)
-            | ItemKind::Comment(_)
-            | ItemKind::HourMarker { .. }
-            | ItemKind::HourInfo { .. }
-            | ItemKind::Event { .. } => 0.0,
+            // an event row that plays a rule may carry how long the rule's files take
+            ItemKind::Event { .. } => self.track.duration.max(0.0),
+            ItemKind::Command(_) | ItemKind::Comment(_) | ItemKind::HourMarker { .. } | ItemKind::HourInfo { .. } => 0.0,
         }
     }
 
     /// Length as shown in the playlist.
     pub fn length_text(&self) -> String {
         match &self.kind {
-            ItemKind::Comment(_)
-            | ItemKind::Command(_)
-            | ItemKind::HourMarker { .. }
-            | ItemKind::HourInfo { .. }
-            | ItemKind::Event { .. } => String::new(),
+            ItemKind::Comment(_) | ItemKind::Command(_) | ItemKind::HourMarker { .. } | ItemKind::HourInfo { .. } => String::new(),
+            // a rule's files are picked when it plays: only a rough length is known
+            ItemKind::Event { .. } if self.est_secs() > 0.0 => format!("~{}", mmss(self.est_secs())),
+            ItemKind::Event { .. } => String::new(),
             ItemKind::Url { secs, .. } | ItemKind::LineIn { secs } if *secs <= 0.0 => "live".into(),
             _ if self.est_secs() <= 0.0 => "—:—".into(),
             _ => mmss(self.est_secs()),
