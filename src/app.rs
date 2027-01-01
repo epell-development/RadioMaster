@@ -3856,6 +3856,24 @@ impl App {
                             ui.label(tr("Website"));
                             ui.add_sized([230.0, 26.0], egui::TextEdit::singleline(&mut enc.url));
                             ui.end_row();
+                            ui.label(tr("Album art address")).on_hover_text(tr(
+                                "Sent with each title so listeners' players can show the cover. RadioMaster serves the cover at /art on the remote control API (Settings, Remote control API) and at /nowplaying/art on RadioMaster Server's web portal; use an address listeners can reach. {artist}, {title} and {n} (a number that changes every track) are filled in.",
+                            ));
+                            ui.add_sized(
+                                [230.0, 26.0],
+                                egui::TextEdit::singleline(&mut enc.art_url).hint_text("http://my-radio.example:8080/art"),
+                            );
+                            ui.label(
+                                RichText::new(if enc.kind == ServerKind::Icecast {
+                                    tr("Needs Icecast 2.5 or Icecast-KH (MP3/AAC)")
+                                } else {
+                                    tr("Shoutcast v1 passes it on; v2 may not")
+                                })
+                                .small()
+                                .color(GRAY),
+                            );
+                            ui.label("");
+                            ui.end_row();
                         });
                         ui.horizontal(|ui| {
                             ui.checkbox(&mut enc.public, tr("List publicly"));
@@ -4059,6 +4077,16 @@ impl App {
                         .desired_width(380.0)
                         .hint_text("https://site/np?artist={artist}&title={title}"),
                 );
+                ui.end_row();
+                ui.label(tr("Album art file"));
+                ui.add(
+                    egui::TextEdit::singleline(&mut core.cfg.export.art_file)
+                        .desired_width(380.0)
+                        .hint_text(tr("e.g. a web server folder: …/www/nowplaying.jpg")),
+                )
+                .on_hover_text(tr(
+                    "A copy of the cover on air, kept up to date (the station logo or RadioMaster's icon when a track has none).",
+                ));
                 ui.end_row();
             });
             ui.separator();

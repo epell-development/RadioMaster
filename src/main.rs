@@ -19,6 +19,7 @@ mod live;
 mod media;
 mod mic;
 mod midi;
+mod nowart;
 mod pdf;
 mod playout;
 mod plays;

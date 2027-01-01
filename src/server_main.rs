@@ -19,6 +19,7 @@ mod link;
 mod live;
 mod media;
 mod mic;
+mod nowart;
 mod playout;
 mod plays;
 mod plugin_ads;
