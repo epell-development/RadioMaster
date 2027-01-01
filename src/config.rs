@@ -984,6 +984,9 @@ pub struct Config {
     pub repeat_track: bool,
     /// play the playlist's rows in random order
     pub shuffle: bool,
+    /// "Stop after every track" (live assist / manual mode): each item plays out and the next one
+    /// waits for Play, until this is turned off. Also shown as the padlock on "Stop after".
+    pub stop_every: bool,
     pub encoders: Vec<EncoderConfig>,
     pub azuracast: AzuraConfig,
     pub carts: Vec<CartPad>,
@@ -1079,6 +1082,7 @@ impl Default for Config {
             random_fill: false,
             repeat_track: false,
             shuffle: false,
+            stop_every: false,
             encoders: vec![EncoderConfig::default()],
             azuracast: AzuraConfig::default(),
             carts: vec![CartPad::default(); 24],

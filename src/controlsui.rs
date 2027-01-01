@@ -155,6 +155,7 @@ impl App {
             "prev" if p.playback => core.prev(),
             "repeat_track" if p.playback => core.cfg.repeat_track = !core.cfg.repeat_track,
             "shuffle" if p.playback => core.cfg.shuffle = !core.cfg.shuffle,
+            "stop_every" if p.playback => core.set_stop_every(!core.cfg.stop_every),
             "stop_after" if p.playback => {
                 let on = !core.stop_after;
                 core.set_stop_after(on);

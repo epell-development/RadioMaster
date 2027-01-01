@@ -256,6 +256,10 @@ $("modeShuffle").addEventListener("change", (e) => {
   saveCfg((c) => { c.shuffle = on; }, on ? "Shuffle is on" : "Shuffle is off");
 });
 $("modeStopAfter").addEventListener("change", (e) => send({ cmd: "stop_after", on: e.target.checked }));
+$("modeStopEvery").addEventListener("change", (e) => {
+  const on = e.target.checked;
+  saveCfg((c) => { c.stop_every = on; }, on ? "Stop after every track is on" : "Stop after every track is off");
+});
 
 $("volume").addEventListener("input", () => { volumeBusy = true; });
 $("volume").addEventListener("change", () => {
@@ -353,7 +357,7 @@ function renderLive() {
   $("wait").textContent = l.wait_until ? (l.wait_label || "Waiting") + " " + new Date(l.wait_until * 1000).toLocaleTimeString() : "";
   $("notify").textContent = l.notify || "";
   $("modeStopAfter").checked = !!l.stop_after;
-  if (cfg) { $("modeRepeat").checked = !!cfg.repeat_track; $("modeShuffle").checked = !!cfg.shuffle; }
+  if (cfg) { $("modeRepeat").checked = !!cfg.repeat_track; $("modeShuffle").checked = !!cfg.shuffle; $("modeStopEvery").checked = !!cfg.stop_every; }
   const key = JSON.stringify(l.encoders);
   if (key !== encKey) { encKey = key; renderEncoders(); }
   const ck = JSON.stringify(l.carts);
