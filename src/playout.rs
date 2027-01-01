@@ -297,6 +297,11 @@ enum ScanMsg {
     Done(Vec<Track>),
 }
 
+/// A playlist command row that stops the playlist where it is (STOP, or PAUSE).
+fn halts(cmd: &str) -> bool {
+    matches!(cmd.split_whitespace().next().map(|w| w.to_ascii_uppercase()).as_deref(), Some("STOP") | Some("PAUSE"))
+}
+
 /// The date-time a marker for hour:minute refers to, as seen from `reference`
 /// (the nearest such time, so 0:00 seen from 23:50 is midnight tomorrow).
 /// How far ahead scheduler hour markers are put in the playlist (minutes).
@@ -713,7 +718,7 @@ impl Playout {
                 if !self.auto_next(Some(0.0)) {
                     self.state = PlayState::Stopped;
                 }
-            } else if self.stop_after {
+            } else if self.holds_at_end() {
                 // let the item on air play out; the end of it stops playback
             } else if let (Some(c), false, true) = (self.active_cues, self.triggered_next, teaser <= 0.0) {
                 // cue-driven (smart or hand-edited) transition: bring the next track in at the mix point;
@@ -1219,16 +1224,57 @@ impl Playout {
         }
     }
 
+    /// Turn "Stop after every track" (live assist) on or off. It's a station setting, so a
+    /// connected app sends it to the server with the rest of the settings.
+    pub fn set_stop_every(&mut self, on: bool) {
+        if self.cfg.stop_every != on {
+            self.cfg.stop_every = on;
+            if self.link.is_none() {
+                self.say(if on {
+                    "Stop after every track is on: each item plays out and the next one waits for Play"
+                } else {
+                    "Stop after every track is off: the playlist carries on by itself"
+                });
+            }
+        }
+    }
+
+    /// True when the item on air must play to its very end instead of mixing into the next row:
+    /// Stop after this track / every track, or the next row is a STOP or PAUSE command
+    /// (or a timed pause), which only makes sense once the item has finished.
+    fn holds_at_end(&self) -> bool {
+        if self.stop_after || self.cfg.stop_every {
+            return true;
+        }
+        if !self.sub_queue.is_empty() || self.pending_jump.is_some() || self.cfg.repeat_track {
+            return false;
+        }
+        self.upcoming().and_then(|i| self.playlist.get(i)).is_some_and(|e| match &e.kind {
+            ItemKind::Command(c) => halts(c),
+            ItemKind::Pause(_) => true,
+            _ => false,
+        })
+    }
+
     /// The item on air ended (or reached its mix point) by itself: decide what comes next.
     /// Checked in this order, first match wins:
-    /// 1. Stop after this track: nothing more starts (the flag turns itself off);
+    /// 1. Stop after this track / every track: nothing more starts (the one-off flag turns itself
+    ///    off, the every-track setting stays on);
     /// 2. a due soft hour marker (`pending_jump`) or the rest of a container (`sub_queue`);
     /// 3. Repeat track: the same file row again;
     /// 4. the usual next row (Shuffle, Loop and Auto-fill are handled in `next_index`).
     ///
     /// The Next button doesn't come through here, so it always moves on. False when nothing plays.
     fn auto_next(&mut self, old_fade: Option<f32>) -> bool {
-        if self.stop_after {
+        if self.stop_after || self.cfg.stop_every {
+            // a container row still has files to play: those belong to the same item
+            if self.cfg.stop_every && !self.stop_after {
+                while let Some(t) = self.sub_queue.pop_front() {
+                    if self.play_file(&t, old_fade) {
+                        return true;
+                    }
+                }
+            }
             self.stop_after = false;
             self.resume_next = true;
             self.say("Stopped after the track, as asked. Press Play or Resume to go on with the next one");
@@ -1268,11 +1314,20 @@ impl Playout {
                     if self.start_index(i, old_fade) {
                         return true;
                     }
+                    if self.halted_at_row() {
+                        return false; // a STOP / PAUSE row: nothing more starts
+                    }
                 }
                 None => return false,
             }
         }
         false
+    }
+
+    /// The row just started was a STOP or PAUSE command that stopped playback there
+    /// (`start_index` clears `resume_next`, and the command sets it again).
+    fn halted_at_row(&self) -> bool {
+        self.state == PlayState::Stopped && self.resume_next
     }
 
     /// Play a row now (double-click / Play).
@@ -1285,6 +1340,9 @@ impl Playout {
         self.wait_until = None;
         if self.start_index(i, Some(xfade)) {
             return true;
+        }
+        if self.halted_at_row() {
+            return true; // a STOP / PAUSE row did what it says
         }
         // the row itself plays nothing (comment, command…): carry on with what follows it
         self.advance(xfade)
@@ -1328,6 +1386,14 @@ impl Playout {
                 self.kind_hint = Some("live");
                 self.started_other(e.title());
                 true
+            }
+            // STOP / PAUSE rows stop the playlist there; Play (or Resume) goes on with the row after.
+            // (Run as station commands they'd let the loop in `advance_inner` start the next row
+            // straight away, and Play would land on the STOP row again.)
+            ItemKind::Command(c) if halts(&c) => {
+                self.say(format!("Command: {}", c.trim()));
+                self.halt_here();
+                false
             }
             ItemKind::Command(c) => {
                 self.run_command(&c);
@@ -1588,6 +1654,7 @@ impl Playout {
                     "row": self.current,
                     "next": self.upcoming().and_then(|i| self.playlist.get(i)).map(|e| e.title()),
                     "stop_after": self.stop_after,
+                    "stop_every": self.cfg.stop_every,
                     "shuffle": self.cfg.shuffle,
                     "repeat_track": self.cfg.repeat_track,
                     "loop": self.cfg.loop_playlist,
@@ -2002,7 +2069,7 @@ impl Playout {
 
     // ------------------------------------------------------------- commands
     /// Station commands for "Add command…" rows, the scheduler, remote controls and plugins:
-    /// STOP, PAUSE, PLAY, RESUME, NEXT, PREV, SEEK <secs>, STOPAFTER [ON|OFF], VOLUME <0-100>, CART <n>,
+    /// STOP, PAUSE, PLAY, RESUME, NEXT, PREV, SEEK <secs>, STOPAFTER [ON|OFF], STOPEVERY [ON|OFF], VOLUME <0-100>, CART <n>,
     /// ENCODER START <n>, ENCODER STOP <n>, LOAD <file.m3u>, INSERT <file>, ADD <file>,
     /// PLAYLIST <tab name>, GENERATE / APPEND <template>, RULE <name>, PLUGIN <plugin> <action>,
     /// RUN <program and arguments>.
@@ -2089,6 +2156,7 @@ impl Playout {
                 Err(_) => self.say("Unknown command: SEEK needs a number of seconds"),
             },
             Some("STOPAFTER") => self.set_stop_after(!arg(1).eq_ignore_ascii_case("OFF")),
+            Some("STOPEVERY") => self.set_stop_every(!arg(1).eq_ignore_ascii_case("OFF")),
             Some("CART") => match arg(1).parse::<usize>() {
                 Ok(n) if n >= 1 => self.trigger_cart(n - 1),
                 _ => self.say("Unknown command: CART needs a pad number (1 is the first pad)"),
@@ -2810,7 +2878,7 @@ impl Playout {
         self.sub_queue.clear();
         self.pending_jump = None;
         self.wait_until = None;
-        if !self.advance(0.0) {
+        if !self.advance(0.0) && !self.halted_at_row() {
             self.resume_next = false;
             self.say("Nothing more to play — add tracks to the playlist");
         }
@@ -2833,6 +2901,14 @@ impl Playout {
             }
             _ => {}
         }
+    }
+
+    /// A STOP or PAUSE row was reached: stop there, and let Play go on with the row after it.
+    fn halt_here(&mut self) {
+        self.stop();
+        self.stop_after = false;
+        self.resume_next = true;
+        self.say("The playlist stopped at a STOP / PAUSE row. Press Play or Resume to go on with the next one");
     }
 
     pub fn stop(&mut self) {
@@ -4542,5 +4618,76 @@ mod tests {
         p.set_stop_after(true);
         p.stop();
         assert!(!p.stop_after);
+    }
+
+    #[test]
+    fn stop_after_every_track_stays_on() {
+        let mut p = playout();
+        let wav = std::env::temp_dir().join("rm_stop_every_test.wav");
+        crate::engine::write_wav(&wav, &vec![0.1; crate::engine::SR as usize], 2, crate::engine::SR).unwrap();
+        let entry = |t: &str| PlEntry::file(Track { title: t.into(), ..Track::from_path(&wav) });
+        p.playlist = vec![entry("one"), entry("two"), entry("three")];
+        p.set_stop_every(true);
+        assert!(p.play_index(0, 0.0));
+        p.state = PlayState::Playing;
+        assert!(p.holds_at_end(), "no mix into the next track");
+        for next in 1..3 {
+            assert!(!p.auto_next(Some(0.0)), "stops when the item ends");
+            p.state = PlayState::Stopped;
+            assert!(p.cfg.stop_every, "and stays on");
+            assert!(p.resume_next);
+            assert_eq!(p.upcoming(), Some(next), "the next row is cued");
+            p.play_pressed(None);
+            assert_eq!(p.current, Some(next));
+            p.state = PlayState::Playing;
+        }
+        // Stop doesn't turn it off; the switch (or STOPEVERY OFF) does
+        p.stop();
+        assert!(p.cfg.stop_every);
+        p.run_command("STOPEVERY OFF");
+        assert!(!p.cfg.stop_every);
+        p.run_command("STOPEVERY");
+        assert!(p.cfg.stop_every);
+        // the settings key may be changed by a presenter on a server
+        let new = Config { stop_every: true, ..Config::default() };
+        assert_eq!(sync::cfg_denied(&Config::default(), &new, &crate::auth::Perms::presenter()), None);
+    }
+
+    #[test]
+    fn stop_and_pause_rows_stop_the_playlist() {
+        let wav = std::env::temp_dir().join("rm_stop_row_test.wav");
+        crate::engine::write_wav(&wav, &vec![0.1; crate::engine::SR as usize], 2, crate::engine::SR).unwrap();
+        let entry = |t: &str| PlEntry::file(Track { title: t.into(), ..Track::from_path(&wav) });
+        for cmd in ["STOP", "pause"] {
+            let mut p = playout();
+            p.playlist = vec![
+                entry("one"),
+                PlEntry::special(ItemKind::Command(cmd.into()), "", 0.0),
+                PlEntry::special(ItemKind::Comment("note".into()), "", 0.0),
+                entry("two"),
+            ];
+            assert!(p.play_index(0, 0.0));
+            p.state = PlayState::Playing;
+            // the track on air plays out rather than mixing into the command
+            assert!(p.holds_at_end(), "{cmd}: hold to the end");
+            // the track ends: the row stops playback and nothing else starts
+            assert!(!p.auto_next(Some(0.0)), "{cmd}: nothing starts");
+            assert_eq!(p.state, PlayState::Stopped, "{cmd}");
+            assert_eq!(p.current, Some(1), "{cmd}");
+            // Play goes on after the row instead of landing on it again
+            p.play_pressed(None);
+            assert_eq!(p.current, Some(3), "{cmd}: Play carries on after the row");
+            // Next onto the row stops there too, and double-clicking it does what it says
+            assert!(p.play_index(0, 0.0));
+            p.state = PlayState::Playing;
+            p.next();
+            assert_eq!((p.state, p.current), (PlayState::Stopped, Some(1)), "{cmd}: Next onto the row");
+            assert!(p.play_index(1, 0.0));
+            assert_eq!(p.state, PlayState::Stopped, "{cmd}: double-clicked row");
+        }
+        // STOP and PAUSE sent as station commands (scheduler, remote) are unchanged
+        let mut p = playout();
+        p.run_command("STOP");
+        assert!(!p.resume_next);
     }
 }

@@ -152,7 +152,7 @@ pub fn cfg_denied(old: &Config, new: &Config, p: &crate::auth::Perms) -> Option<
         "azuracast" => p.tool(tool::AZURACAST),
         "carts" => p.jingles,
         "encoders" | "recording" => p.streaming,
-        "mic_gain" | "mic_duck" | "mic_mode" | "volume" | "repeat_track" | "shuffle" => p.playback,
+        "mic_gain" | "mic_duck" | "mic_mode" | "volume" | "repeat_track" | "shuffle" | "stop_every" => p.playback,
         "loop_playlist" | "random_fill" | "hour_lines" | "announce" => p.edit_playlists,
         _ => p.settings,
     };
@@ -1303,7 +1303,7 @@ mod tests {
         assert!(c.allowed(&crate::auth::Perms::presenter()));
         // a presenter may turn Repeat track and Shuffle on
         let old = Config::default();
-        let new = Config { repeat_track: true, shuffle: true, ..old.clone() };
+        let new = Config { repeat_track: true, shuffle: true, stop_every: true, ..old.clone() };
         assert_eq!(cfg_denied(&old, &new, &crate::auth::Perms::presenter()), None);
         // the server's flag shows in the app
         let (tx, _rx) = crossbeam_channel::unbounded();

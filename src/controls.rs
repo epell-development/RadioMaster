@@ -41,6 +41,7 @@ pub const ACTIONS: &[ActionDef] = &[
     a("repeat_track", PLAYBACK, "Repeat track on / off", &[]),
     a("shuffle", PLAYBACK, "Shuffle on / off", &[]),
     a("stop_after", PLAYBACK, "Stop after this track on / off", &[]),
+    a("stop_every", PLAYBACK, "Stop after every track (live assist) on / off", &[]),
     rep("volume_up", PLAYBACK, "Volume up", &["Alt+ArrowUp"]),
     rep("volume_down", PLAYBACK, "Volume down", &["Alt+ArrowDown"]),
     rep("seek_back", PLAYBACK, "Back 30 seconds in the track", &["Alt+ArrowLeft"]),

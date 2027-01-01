@@ -1910,7 +1910,7 @@ impl App {
             let now = core.now();
             let st = core.status.clone();
             let title = Some(core.on_air_text()).filter(|t| !t.is_empty()).unwrap_or_else(|| "No track playing".into());
-            let coming = if core.stop_after && core.state != PlayState::Stopped {
+            let coming = if (core.stop_after || core.cfg.stop_every) && core.state != PlayState::Stopped {
                 tr("Stops after this track").to_string()
             } else {
                 match core.upcoming().and_then(|i| core.playlist.get(i)) {
@@ -2206,12 +2206,33 @@ impl App {
                 {
                     core.cfg.shuffle = !v;
                 }
-                let v = core.stop_after;
-                if toggle(ui, v, tr("🔚 Stop after this track"))
-                    .on_hover_text(tr("Stop when the item on air ends (turns itself off once it has)"))
+                // "Stop after this track": a click is the one-off; right-click locks it on
+                // (the same setting as "Stop after every track", shown with a padlock)
+                let locked = core.cfg.stop_every;
+                let v = core.stop_after || locked;
+                let text = if locked { tr("🔚 Stop after this track 🔒") } else { tr("🔚 Stop after this track") };
+                let r = toggle(ui, v, text).on_hover_text(if locked {
+                    tr("Locked on: playback stops after every track until this is unlocked. Click or right-click to unlock")
+                } else {
+                    tr("Stop when the item on air ends (turns itself off once it has). Right-click to lock it on for every track")
+                });
+                if r.secondary_clicked() {
+                    core.set_stop_every(!locked);
+                } else if r.clicked() {
+                    if locked {
+                        core.set_stop_every(false);
+                    } else {
+                        core.set_stop_after(!v);
+                    }
+                }
+                let v = core.cfg.stop_every;
+                if toggle(ui, v, tr("⏸ Stop after every track"))
+                    .on_hover_text(tr(
+                        "Live assist: each item plays to its end and the next one waits for Play (or Resume), until this is turned off",
+                    ))
                     .clicked()
                 {
-                    core.set_stop_after(!v);
+                    core.set_stop_every(!v);
                 }
                 // after "Stop after this track" has stopped playback: go on with the next row
                 if core.resume_next && core.state == PlayState::Stopped {
@@ -2484,6 +2505,7 @@ impl App {
                                 ui.checkbox(&mut core.cfg.random_fill,"Fill from music library");
                                 ui.checkbox(&mut core.cfg.repeat_track, tr("Repeat track"));
                                 ui.checkbox(&mut core.cfg.shuffle, tr("Shuffle"));
+                                ui.checkbox(&mut core.cfg.stop_every, tr("Stop after every track (live assist)"));
                                 ui.separator();
                                 ui.heading(tr("Transitions"));
                                 self.smart_fade_settings(ui, core);
