@@ -1458,7 +1458,7 @@ impl Playout {
         let kind = self.kind_hint.take().unwrap_or_else(|| self.kind_of(&t.path));
         self.after_start(text.clone());
         self.log_history(&text, kind, Some(&t.path), t.duration);
-        self.push_metadata(&text);
+        self.push_metadata(&text, Some(t.path.clone()));
         self.export_now(t);
         let now = Local::now().timestamp();
         self.plays.insert(t.path.clone(), now);
@@ -1675,7 +1675,7 @@ impl Playout {
         self.after_start(label.clone());
         let kind = self.kind_hint.take().unwrap_or("other");
         self.log_history(&label, kind, None, 0.0);
-        self.push_metadata(&label);
+        self.push_metadata(&label, None);
         self.plugin_event("item_started", json!({ "text": label, "title": label }));
     }
 
@@ -3413,17 +3413,29 @@ impl Playout {
         self.handles.remove(i);
     }
 
-    fn push_metadata(&self, text: &str) {
-        for (i, h) in self.handles.iter().enumerate() {
-            if let Some(h) = h {
-                if h.is_running() && self.cfg.encoders[i].send_metadata {
-                    let (c, t) = (self.cfg.encoders[i].clone(), text.to_string());
-                    thread::spawn(move || {
-                        let _ = stream::send_metadata(&c, &t);
-                    });
-                }
+    /// Tell the stream servers what is on air, after finding its album art (`track`: the file, or
+    /// None for streams, line input…) so the art address they are sent already shows it.
+    fn push_metadata(&self, text: &str, track: Option<PathBuf>) {
+        let encs: Vec<crate::config::EncoderConfig> = self
+            .handles
+            .iter()
+            .zip(&self.cfg.encoders)
+            .filter(|(h, e)| e.send_metadata && h.as_ref().is_some_and(|h| h.is_running()))
+            .map(|(_, e)| e.clone())
+            .collect();
+        let art_file = self.cfg.export.art_file.clone();
+        let text = text.to_string();
+        thread::spawn(move || {
+            crate::nowart::publish(track.as_deref(), &art_file);
+            let n = crate::nowart::serial();
+            for c in encs {
+                let t = text.clone();
+                // (one at a time would let a slow server hold up the others)
+                thread::spawn(move || {
+                    let _ = stream::send_metadata(&c, &t, n);
+                });
             }
-        }
+        });
     }
 
     // ------------------------------------------------- generator / ads / misc

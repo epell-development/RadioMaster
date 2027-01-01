@@ -469,7 +469,7 @@ fn run(
         thread::spawn(move || {
             thread::sleep(Duration::from_millis(1500));
             if !t.is_empty() {
-                let _ = send_metadata(&c, &t);
+                let _ = send_metadata(&c, &t, crate::nowart::serial());
             }
         });
     }
@@ -503,29 +503,36 @@ fn run(
     }
 }
 
-/// Update the "now playing" text on the server.
-pub fn send_metadata(cfg: &EncoderConfig, song: &str) -> Result<()> {
+/// Update the "now playing" text on the server, with the album art address when one is set
+/// (`art`: the picture's number, see `nowart::url`).
+pub fn send_metadata(cfg: &EncoderConfig, song: &str, art: u64) -> Result<()> {
     let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(6)).build();
+    let url = crate::nowart::url(&cfg.art_url, song, art);
+    let with_url = |r: ureq::Request| if url.is_empty() { r } else { r.query("url", &url) };
     let auth = format!("Basic {}", B64.encode(format!("{}:{}", cfg.username, cfg.password)));
     match cfg.kind {
         ServerKind::Icecast => {
-            agent
-                .get(&format!("http://{}:{}/admin/metadata", cfg.host, cfg.port))
-                .set("Authorization", &auth)
-                .query("mount", &norm_mount(&cfg.mount))
-                .query("mode", "updinfo")
-                .query("song", song)
-                .query("charset", "UTF-8")
-                .call()?;
+            with_url(
+                agent
+                    .get(&format!("http://{}:{}/admin/metadata", cfg.host, cfg.port))
+                    .set("Authorization", &auth)
+                    .query("mount", &norm_mount(&cfg.mount))
+                    .query("mode", "updinfo")
+                    .query("song", song)
+                    .query("charset", "UTF-8"),
+            )
+            .call()?;
         }
         ServerKind::Shoutcast => {
-            agent
-                .get(&format!("http://{}:{}/admin.cgi", cfg.host, cfg.port))
-                .query("sid", "1")
-                .query("mode", "updinfo")
-                .query("pass", &cfg.password)
-                .query("song", song)
-                .call()?;
+            with_url(
+                agent
+                    .get(&format!("http://{}:{}/admin.cgi", cfg.host, cfg.port))
+                    .query("sid", "1")
+                    .query("mode", "updinfo")
+                    .query("pass", &cfg.password)
+                    .query("song", song),
+            )
+            .call()?;
         }
     }
     Ok(())
@@ -534,6 +541,32 @@ pub fn send_metadata(cfg: &EncoderConfig, song: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn titles_carry_the_album_art_address() {
+        use std::io::{BufRead, BufReader};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let got = thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&s).read_line(&mut line).unwrap();
+            let _ = s.write_all(b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n");
+            line
+        });
+        let cfg = EncoderConfig {
+            host: "127.0.0.1".into(),
+            port,
+            mount: "/radio.mp3".into(),
+            art_url: "http://radio.example:8080/art".into(),
+            ..Default::default()
+        };
+        send_metadata(&cfg, "Artist - Title", 7).unwrap();
+        let line = got.join().unwrap();
+        assert!(line.starts_with("GET /admin/metadata?"), "{line}");
+        assert!(line.contains("song=Artist"), "{line}");
+        assert!(line.contains("url=http%3A%2F%2Fradio.example%3A8080%2Fart%3Fv%3D7"), "{line}");
+    }
 
     #[test]
     fn command_lines_split_like_a_shell() {

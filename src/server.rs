@@ -548,6 +548,12 @@ impl Api {
                 return;
             }
         }
+        if *req.method() == tiny_http::Method::Get && (path == "/nowplaying/art" || path == "/api/v1/art") {
+            // no sign-in: listeners' players fetch it from the address sent with the title (nowart.rs)
+            let (bytes, mime) = crate::nowart::current();
+            let _ = req.respond(crate::remote::art_response(bytes, mime));
+            return;
+        }
         if portal && *req.method() == tiny_http::Method::Get {
             let file: Option<(&'static [u8], &str)> = match path {
                 "/" | "/index.html" => Some((PORTAL_HTML.as_bytes(), "text/html; charset=utf-8")),

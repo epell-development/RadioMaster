@@ -118,6 +118,8 @@ pub struct EncoderConfig {
     pub url: String,
     pub public: bool,
     pub send_metadata: bool,
+    /// web address of the on-air album art, sent with each title (`nowart::url`); empty: none
+    pub art_url: String,
     /// what the stream is encoded as
     pub format: StreamFormat,
     /// `StreamFormat::Custom`: command line that reads 16-bit 44.1 kHz stereo PCM on stdin and writes
@@ -210,6 +212,7 @@ impl Default for EncoderConfig {
             url: String::new(),
             public: false,
             send_metadata: true,
+            art_url: String::new(),
             format: StreamFormat::Mp3,
             command: String::new(),
             content_type: String::new(),
@@ -809,6 +812,8 @@ pub struct ExportCfg {
     pub xml_file: String,
     /// URL with {artist} and {title} placeholders
     pub http_url: String,
+    /// where to keep a copy of the on-air album art (empty: nowhere)
+    pub art_file: String,
 }
 
 #[derive(Serialize, Deserialize, Clone)]

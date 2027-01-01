@@ -2,6 +2,7 @@
 //!   GET /api/status  /api/play  /api/pause  /api/stop  /api/next  /api/prev
 //!   GET /api/volume?v=0.8   /api/seek?s=30   /api/cart?i=0   /api/insert?path=C:\x.mp3
 //! Add `&pw=PASSWORD` to every call if a password is set.
+//!   GET /art  the album art on air (no password: listeners' players fetch it, see nowart.rs)
 
 use crate::playout::{PlayState, Playout};
 use parking_lot::Mutex;
@@ -26,6 +27,11 @@ pub fn spawn(core: Arc<Mutex<Playout>>, port: u16, password: String) {
                     (a == k).then(|| urlencoding::decode(b).ok().map(|c| c.to_string())).flatten()
                 })
             };
+            if path == "/art" || path == "/api/art" {
+                let (bytes, mime) = crate::nowart::current();
+                let _ = req.respond(art_response(bytes, mime));
+                continue;
+            }
             let body = if !password.is_empty() && param("pw").as_deref() != Some(password.as_str()) {
                 serde_json::json!({"ok": false, "error": "unauthorized"})
             } else {
@@ -42,6 +48,7 @@ pub fn spawn(core: Arc<Mutex<Playout>>, port: u16, password: String) {
                             "position": c.status.pos, "duration": c.status.total,
                             "volume": c.cfg.volume, "next": next,
                             "playlist_length": c.playlist.len(),
+                            "art": format!("/art?v={}", crate::nowart::serial()),
                             "repeat_track": c.cfg.repeat_track, "shuffle": c.cfg.shuffle, "stop_after": c.stop_after, "resume_next": c.resume_next,
                         })
                     }
@@ -96,4 +103,14 @@ pub fn spawn(core: Arc<Mutex<Playout>>, port: u16, password: String) {
             let _ = req.respond(tiny_http::Response::from_string(body.to_string()).with_header(hdr));
         }
     });
+}
+
+/// The on-air picture, for any site or player to show (it is what the stream itself announces).
+pub fn art_response(bytes: std::sync::Arc<Vec<u8>>, mime: &str) -> tiny_http::Response<std::io::Cursor<Vec<u8>>> {
+    let h = |k: &str, v: &str| tiny_http::Header::from_bytes(k.as_bytes(), v.as_bytes()).unwrap();
+    tiny_http::Response::from_data(bytes.to_vec())
+        .with_header(h("Content-Type", mime))
+        .with_header(h("Cache-Control", "no-cache"))
+        .with_header(h("Access-Control-Allow-Origin", "*"))
+        .with_header(h("X-Content-Type-Options", "nosniff"))
 }
